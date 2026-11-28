@@ -36,7 +36,7 @@ function createWindow() {
       preload: path.join(__dirname, '../preload/preload.js'),
       nodeIntegration: false,
       contextIsolation: true,
-      // Content HQ opens inside the window in a locked-down <webview>
+      // FeedHQ opens inside the window in a locked-down <webview>
       webviewTag: true,
     },
   })
@@ -78,7 +78,7 @@ app.whenReady().then(() => {
   // Pass TimerManager to IPC so start/stop go through it
   registerIpcHandlers(timerManager)
 
-  // Keep Content HQ's phone view of Billable up to date
+  // Keep FeedHQ's phone view of Billable up to date
   startPhoneSync(timerManager)
 
   // Global shortcut: Cmd+Shift+Space to toggle timer

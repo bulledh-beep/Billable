@@ -10,8 +10,8 @@ import { buildSnapshot } from './phone-snapshot'
 import { applyAction, type ActionResult, type IncomingAction } from './phone-actions'
 import type { TimerManager } from './timer-manager'
 
-// Phone sync with Content HQ. The Mac stays the source of truth:
-//   - it sends Content HQ a snapshot of Billable whenever something changes,
+// Phone sync with FeedHQ. The Mac stays the source of truth:
+//   - it sends FeedHQ a snapshot of Billable whenever something changes,
 //   - it picks up changes made on the phone (the "actions"), applies them,
 //     and acknowledges each one in the same request as a snapshot that
 //     already includes its effect.
@@ -19,12 +19,12 @@ import type { TimerManager } from './timer-manager'
 // the Mac wakes or unlocks, and soon after anything changes on the Mac.
 //
 // The connection belongs to the profile that was open when it was made and
-// only ever talks to the Content HQ address that issued it. Its token is
+// only ever talks to the FeedHQ address that issued it. Its token is
 // encrypted with the macOS Keychain and never logged or shown.
 
 const CONFIG_FILE = 'phone-sync.json'
 const TOKEN_PATTERN = /^bhq_[A-Za-z0-9_-]{40,64}$/
-const MIN_GAP_MS = 5_200 // Content HQ allows one request every 5 seconds
+const MIN_GAP_MS = 5_200 // FeedHQ allows one request every 5 seconds
 const DEFAULT_INTERVAL_S = 20
 const REQUEST_TIMEOUT_MS = 15_000
 const CHANGE_POLL_MS = 3_000
@@ -169,7 +169,7 @@ function backoffMs() {
   return Math.min(300_000, 20_000 * 2 ** Math.min(failures - 1, 4))
 }
 
-// ---------- Talking to Content HQ ----------
+// ---------- Talking to FeedHQ ----------
 
 async function computerName(): Promise<string> {
   if (deviceName) return deviceName
@@ -228,7 +228,7 @@ async function tick() {
   loadForActiveProfile()
   const c = conn
   if (!c) return
-  // Content HQ asked us to wait (429 Retry-After)
+  // FeedHQ asked us to wait (429 Retry-After)
   if (Date.now() < notBefore) { schedule(notBefore - Date.now()); return }
   inFlight = true
   let followUp: number | null = DEFAULT_INTERVAL_S * 1000
@@ -260,18 +260,18 @@ async function tick() {
       conn = null
       setStatus({
         connected: false, state: 'revoked', host: null, connectedAt: null,
-        message: 'This Mac was disconnected in Content HQ. Connect it again from Content HQ’s settings.',
+        message: 'This Mac was disconnected in FeedHQ. Connect it again from FeedHQ’s settings.',
       })
       followUp = null
       return
     }
     if (res.status === 409) {
-      setStatus({ state: 'mismatch', message: 'Content HQ is linked to a different Billable profile. Disconnect and connect again from this profile.' })
+      setStatus({ state: 'mismatch', message: 'FeedHQ is linked to a different Billable profile. Disconnect and connect again from this profile.' })
       followUp = 10 * 60_000
       return
     }
     if (res.status === 404) {
-      setStatus({ state: 'unavailable', message: 'Content HQ doesn’t have phone sync turned on yet.' })
+      setStatus({ state: 'unavailable', message: 'FeedHQ doesn’t have phone sync turned on yet.' })
       followUp = 5 * 60_000
       return
     }
@@ -285,7 +285,7 @@ async function tick() {
       const detail = (await res.text().catch(() => '')).slice(0, 500)
       console.error(`[phone] sync refused (${res.status}):`, detail)
       failures++
-      setStatus({ state: 'error', message: `Content HQ didn’t accept the sync (error ${res.status}). Billable will keep trying.` })
+      setStatus({ state: 'error', message: `FeedHQ didn’t accept the sync (error ${res.status}). Billable will keep trying.` })
       followUp = Math.max(60_000, backoffMs())
       return
     }
@@ -293,7 +293,7 @@ async function tick() {
     const json = await res.json().catch(() => null) as any
     if (!json || json.ok !== true || !Array.isArray(json.actions)) {
       failures++
-      setStatus({ state: 'error', message: 'Content HQ sent back something Billable couldn’t read.' })
+      setStatus({ state: 'error', message: 'FeedHQ sent back something Billable couldn’t read.' })
       followUp = Math.max(60_000, backoffMs())
       return
     }
@@ -325,7 +325,7 @@ async function tick() {
     console.warn('[phone] sync failed:', (err as Error)?.message || err)
     setStatus({
       state: 'offline',
-      message: offline ? 'Your Mac is offline. Billable will sync when it’s back.' : 'Couldn’t reach Content HQ. Billable will keep trying.',
+      message: offline ? 'Your Mac is offline. Billable will sync when it’s back.' : 'Couldn’t reach FeedHQ. Billable will keep trying.',
     })
     followUp = backoffMs()
   } finally {
@@ -393,13 +393,13 @@ function applyIncoming(list: unknown[]): Array<Pick<ActionResult, 'status' | 'su
 const pendingConnects = new Map<string, { token: string; origin: string; expires: number }>()
 
 /**
- * Content HQ, inside Billable's own window, handed over a connection token.
+ * FeedHQ, inside Billable's own window, handed over a connection token.
  * Nothing is stored until the person confirms in Billable.
  */
 /**
- * Which Content HQ account a token belongs to, asked of Content HQ itself, so
+ * Which FeedHQ account a token belongs to, asked of FeedHQ itself, so
  * the confirmation can name it. A page that slipped in someone else's token
- * would show their email. Content HQ versions without this route answer 404,
+ * would show their email. FeedHQ versions without this route answer 404,
  * and the confirmation just goes without the email.
  */
 async function accountForToken(token: string, origin: string): Promise<{ email: string | null; refused: boolean }> {
@@ -430,7 +430,7 @@ export async function requestConnect(token: string, origin: string) {
 
   const account = await accountForToken(token, url.origin)
   if (account.refused) {
-    broadcast('phone:connect-error', 'Content HQ didn’t recognise that connection. Click Connect this Mac again.')
+    broadcast('phone:connect-error', 'FeedHQ didn’t recognise that connection. Click Connect this Mac again.')
     return
   }
   for (const [key, value] of pendingConnects) if (value.expires < Date.now()) pendingConnects.delete(key)
@@ -469,7 +469,7 @@ export async function disconnectPhone(): Promise<PhoneSyncStatus & { remoteDisco
   if (nextTimer) { clearTimeout(nextTimer); nextTimer = null; nextDueAt = 0 }
   forgetConnection(c.profileId)
   setStatus({ connected: false, state: 'off', host: null, connectedAt: null, lastSyncAt: null, message: null })
-  // Tell Content HQ too, so it deletes its copy. If it can't be reached, the
+  // Tell FeedHQ too, so it deletes its copy. If it can't be reached, the
   // person is told to disconnect there as well.
   let remoteDisconnected = false
   try {

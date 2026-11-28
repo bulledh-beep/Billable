@@ -200,7 +200,7 @@ function runMigrations() {
   db.exec('CREATE INDEX IF NOT EXISTS idx_time_entries_invoice ON time_entries(invoice_id)')
   db.exec('CREATE INDEX IF NOT EXISTS idx_time_entries_project ON time_entries(project_id)')
 
-  // ----- Changes made on the phone through Content HQ -----
+  // ----- Changes made on the phone through FeedHQ -----
   // One row per action, so a redelivered action is never applied twice, and
   // Settings can show what the phone did.
   db.exec(`

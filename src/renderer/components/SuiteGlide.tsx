@@ -6,7 +6,7 @@ import type { SuiteApp } from './SuiteSwitch'
  * Moving between the two apps. The app showing eases back towards the icon
  * just chosen and fades, while the other eases in from the same point, the
  * icon lifting with a soft glow of its app's colour - a short, light move
- * suited to a large window, where Content HQ's phone glides all the way into
+ * suited to a large window, where FeedHQ's phone glides all the way into
  * the icon. Both apps stay loaded in the window, so this moves the real
  * screens, live.
  *
@@ -23,7 +23,7 @@ const LEAVE_MS = 240
 /** ...and the other starts in this far into it, so the two cross. */
 const ENTER_FROM_MS = 110
 const ENTER_MS = 420
-const COLOR: Record<SuiteApp, string> = { billable: '#ff9a1a', content: '#1c9a8b' }
+const COLOR: Record<SuiteApp, string> = { billable: '#ff9a1a', content: '#2f6fed' }
 
 export function shouldGlide() {
   return !window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -32,7 +32,7 @@ export function shouldGlide() {
 /** The ground of the app being opened, a shade darker. */
 function ground(to: SuiteApp) {
   const dark = document.documentElement.classList.contains('dark')
-  const base = to === 'billable' ? 'rgb(var(--bg))' : dark ? '#0b1415' : '#eef4f2'
+  const base = to === 'billable' ? 'rgb(var(--bg))' : dark ? '#070b14' : '#eef2f8'
   return `color-mix(in srgb, ${base} 94%, #000)`
 }
 

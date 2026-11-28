@@ -53,14 +53,14 @@ export default function App() {
     return () => { unsub?.() }
   }, [navigate])
 
-  // Content HQ loads the first time you open it, then stays alive
+  // FeedHQ loads the first time you open it, then stays alive
   const onContentHq = location.pathname === '/content'
   const [contentHqOpened, setContentHqOpened] = useState(false)
   useEffect(() => { if (onContentHq) setContentHqOpened(true) }, [onContentHq])
 
   // The suite switch: remember where you were in Billable and which app was last open
   const lastBillableRoute = useRef('/')
-  // Billable keeps showing where it was left while Content HQ is up, so it
+  // Billable keeps showing where it was left while FeedHQ is up, so it
   // can glide away (and back) as itself rather than as an empty page.
   const lastBillableLocation = useRef(location)
   useEffect(() => {
@@ -72,7 +72,7 @@ export default function App() {
   }, [location, onContentHq])
   const billableLocation = onContentHq ? lastBillableLocation.current : location
 
-  // New Billable page, start at the top (going over to Content HQ and back is not one)
+  // New Billable page, start at the top (going over to FeedHQ and back is not one)
   useEffect(() => {
     mainRef.current?.scrollTo({ top: 0 })
   }, [billableLocation.pathname])
@@ -147,7 +147,7 @@ export default function App() {
           aria-hidden={onContentHq}
         >
           {/* Under the same location as Billable's pages, so its nav keeps its
-            * place while Content HQ is up and as Billable glides away. */}
+            * place while FeedHQ is up and as Billable glides away. */}
           <Routes location={billableLocation}>
             <Route path="*" element={<Sidebar isRunning={isRunning || isPaused} onStopTimer={stopTimer} onSwitchApp={switchApp} />} />
           </Routes>
@@ -197,7 +197,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Content HQ: loads the first time it is opened, then stays alive. */}
+        {/* FeedHQ: loads the first time it is opened, then stays alive. */}
         {contentHqOpened && (
           <div
             ref={layers.content}

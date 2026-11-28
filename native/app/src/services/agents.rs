@@ -1,13 +1,13 @@
-//! FeedHQ's Agents screen: the bridge between the Content HQ page in the
+//! FeedHQ's Agents screen: the bridge between the FeedHQ page in the
 //! window and the agents engine (the billable-agents crate, PROTOCOL.md).
 //!
 //! - The page posts protocol envelopes with `window.ipc.postMessage(json)`.
-//!   Only Content HQ's own origin is heard (content_hq.rs checks the frame's
+//!   Only FeedHQ's own origin is heard (content_hq.rs checks the frame's
 //!   address before a message gets here).
 //! - The engine starts on the page's first message, or when phone sync is
 //!   connected (so the website and phone can reach this Mac).
 //! - Its replies and events go back with
-//!   `window.__feedhqAgents.receive(<json string>)`, only while Content HQ's
+//!   `window.__feedhqAgents.receive(<json string>)`, only while FeedHQ's
 //!   own page is showing. Until the page says `hello` (again after each
 //!   load) they wait here, at most 500.
 //! - `billable://oauth?…` (FeedHQ sign-in finishing) goes to the engine.
@@ -105,7 +105,7 @@ fn with<R>(f: impl FnOnce(&mut Bridge) -> R) -> R {
     BRIDGE.with(|b| f(&mut b.borrow_mut()))
 }
 
-/// A message from Content HQ's page (the web view's IPC handler, main
+/// A message from FeedHQ's page (the web view's IPC handler, main
 /// thread). Kept for the next tick.
 pub fn from_page(message: String) {
     with(|b| b.incoming.push(message));
@@ -192,7 +192,7 @@ fn delivery_script(messages: &[String]) -> String {
     calls.join(";\n")
 }
 
-/// Content HQ's own page is the one showing (not its Supabase sign-in or
+/// FeedHQ's own page is the one showing (not its Supabase sign-in or
 /// anything else the view may be on).
 fn page_is_home(cx: &App) -> bool {
     let home = origin_of(&content_hq::home_url(cx));

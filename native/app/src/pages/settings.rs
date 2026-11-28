@@ -1,6 +1,6 @@
 //! Settings.tsx (+ SettingsLayout.tsx, ThemeToggle.tsx and
 //! PhoneSyncSettings.tsx): business details, invoice numbering and payment
-//! methods, rates and rounding, Content HQ, the phone connection,
+//! methods, rates and rounding, FeedHQ, the phone connection,
 //! appearance, updates, and backups of the open profile.
 //!
 //! The phone-sync and updater services aren't in the native build yet. The
@@ -466,10 +466,10 @@ impl SettingsPage {
             if disconnecting {
                 cx.update(|cx| {
                     if remote == Some(true) {
-                        toast_success("Disconnected. Content HQ deleted its copy of your Billable data.", cx);
+                        toast_success("Disconnected. FeedHQ deleted its copy of your Billable data.", cx);
                     } else {
                         crate::components::toast::toast_for(
-                            "Disconnected on this Mac, but Content HQ couldn’t be reached. Disconnect in Content HQ’s settings too, so it deletes its copy.",
+                            "Disconnected on this Mac, but FeedHQ couldn’t be reached. Disconnect in FeedHQ’s settings too, so it deletes its copy.",
                             crate::components::ToastIcon::None,
                             7000,
                             cx,
@@ -834,8 +834,8 @@ impl Render for SettingsPage {
             srow("Timer rounding", Some("Applied when a timer stops. Timers under a minute are always discarded.".into()), div().w(r(60.)).child(rounding)),
         ]));
 
-        // Content HQ
-        block = block.child(section(&t, "Content HQ", Some("Your content workspace, opened inside Billable from the sidebar."), vec![
+        // FeedHQ
+        block = block.child(section(&t, "FeedHQ", Some("Your content workspace, opened inside Billable from the sidebar."), vec![
             srow(
                 "Address",
                 Some("Leave blank for the live workspace. Changes apply the next time Billable opens.".into()),
@@ -843,12 +843,12 @@ impl Render for SettingsPage {
             ),
             srow(
                 "Sign-in",
-                Some("Content HQ keeps you signed in inside Billable. Sign out here to switch accounts.".into()),
-                fit(Button::secondary("content-hq-sign-out", "Sign out of Content HQ").on_click(|_, _, cx| {
+                Some("FeedHQ keeps you signed in inside Billable. Sign out here to switch accounts.".into()),
+                fit(Button::secondary("content-hq-sign-out", "Sign out of FeedHQ").on_click(|_, _, cx| {
                     let task = content_hq_sign_out(cx);
                     cx.spawn(async move |cx| {
                         if task.await.is_ok() {
-                            cx.update(|cx| toast_success("Signed out of Content HQ. It will ask you to sign in next time.", cx));
+                            cx.update(|cx| toast_success("Signed out of FeedHQ. It will ask you to sign in next time.", cx));
                         }
                     })
                     .detach();
@@ -924,7 +924,7 @@ impl Render for SettingsPage {
             page = page.child(confirm_dialog(
                 "phone-disconnect",
                 "Disconnect your phone?",
-                "Content HQ will stop getting updates from Billable and delete its copy. Your records on this Mac aren’t touched.",
+                "FeedHQ will stop getting updates from Billable and delete its copy. Your records on this Mac aren’t touched.",
                 "Disconnect",
                 true,
                 move |_, cx| {
@@ -1034,7 +1034,7 @@ impl SettingsPage {
                 .flex_col()
                 .gap(r(3.))
                 .child(status_line(line))
-                .child(fit(Button::secondary("phone-open-content", "Open Content HQ").on_click(|_, w, cx| navigate(Route::Content, w, cx))))
+                .child(fit(Button::secondary("phone-open-content", "Open FeedHQ").on_click(|_, w, cx| navigate(Route::Content, w, cx))))
         };
 
         let login = match self.phone.login.filter(|l| l.available) {
@@ -1087,14 +1087,14 @@ impl SettingsPage {
             list
         };
 
-        Some(section(t, "Billable on your phone", Some("Use Billable from Content HQ on your iPhone. Your Mac keeps the real records."), vec![
+        Some(section(t, "Billable on your phone", Some("Use Billable from FeedHQ on your iPhone. Your Mac keeps the real records."), vec![
             srow(
                 "Connection",
                 Some(
                     if status.connected {
                         "Changes on your phone reach this Mac within about 20 seconds while Billable is open, or as soon as your Mac wakes up."
                     } else {
-                        "In Content HQ, open Settings → Billable and click Connect this Mac."
+                        "In FeedHQ, open Settings → Billable and click Connect this Mac."
                     }
                     .into(),
                 ),
@@ -1321,7 +1321,7 @@ pub struct PhoneReply {
     pub status: Option<PhoneStatus>,
     pub activity: Option<Vec<PhoneActivity>>,
     pub login: Option<LoginItem>,
-    /// After a disconnect: whether Content HQ deleted its copy.
+    /// After a disconnect: whether FeedHQ deleted its copy.
     pub remote_disconnected: Option<bool>,
 }
 
@@ -1459,8 +1459,8 @@ fn update_service(call: UpdateCall, push: Sink<UpdaterReply>, cx: &mut App) -> T
     }
 }
 
-/// Content HQ's "Sign out" (ipc `contentHq:signOut` clears the web view's
-/// signed-in session). The native build has no Content HQ web view yet, so
+/// FeedHQ's "Sign out" (ipc `contentHq:signOut` clears the web view's
+/// signed-in session). The native build has no FeedHQ web view yet, so
 /// there's no session to clear.
 fn content_hq_sign_out(_cx: &mut App) -> Task<anyhow::Result<()>> {
     Task::ready(Ok(()))
