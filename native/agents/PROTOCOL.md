@@ -158,7 +158,7 @@ Engine → screen, an **event** (any time, not tied to a request):
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{ client: "billable" \| "web" \| "phone" }` | `{ engine: "mac" \| "cloud", engineVersion, protocol: 1, agents: Agent[], feedhq: { connected: boolean, account: string \| null }, device: string \| null, features?: string[] }` (`features` lists what this engine adds to v1: `"folders"` (cwd + system.pickFolder), `"orchestrator"`, `"bulk-delete"`, `"coordinator"`, `"decisions"`, `"memory"`, `"lookups"`, `"review"`, `"tools"`, `"computer"`, `"attachments"`, `"modes"`, `"steer"`; missing = none) |
+| `hello` | `{ client: "billable" \| "web" \| "phone" }` | `{ engine: "mac" \| "cloud", engineVersion, protocol: 1, agents: Agent[], feedhq: { connected: boolean, account: string \| null }, device: string \| null, features?: string[] }` (`features` lists what this engine adds to v1: `"folders"` (cwd + system.pickFolder), `"orchestrator"`, `"bulk-delete"`, `"coordinator"`, `"decisions"`, `"memory"`, `"lookups"`, `"review"`, `"tools"`, `"computer"`, `"attachments"`, `"modes"`, `"steer"`, `"limits"`, `"schedule"`; missing = none) |
 | `threads.list` | `{ includeArchived?: boolean }` | `{ threads: Thread[] }` (newest `updatedAt` first) |
 | `thread.get` | `{ threadId }` | `{ thread: Thread, items: Item[], approvals: Approval[] }` (items oldest first) |
 | `thread.create` | `{ agent, model, effort?: string \| null, cwd?: string \| null, role?: "orchestrator" \| null, projectId?: string \| null, mode?: Mode }` | `{ thread: Thread }` (`mode` left out: `trusted` for a coordinator, `ask` otherwise) |
@@ -217,6 +217,8 @@ their next message starts fresh with a handoff).
 | `agents.changed` | `agents: Agent[]` |
 | `feedhq.status` | `connected: boolean, account: string \| null` |
 | `memory.updated` | `projectId, text, updatedAt: string \| null` |
+| `limits.updated` | `limits: Limit[]` (see "Limits and schedules") |
+| `schedules.updated` | `schedules: Schedule[]` |
 
 ## Orchestrator (Mac engine)
 
@@ -439,6 +441,42 @@ Attachment = { name, kind: "image" | "file" | "folder", path: string, size?: num
   writes `/<name> ` in the box; Claude Code runs it.
 - `cwd` is only taken from Billable itself; from the relay these use the
   chat's own folder.
+
+## Limits and schedules (Mac engine, `features` "limits", "schedule")
+
+The plan meter: while a turn the person started runs, Claude Code reports
+where their plan stands (`rate_limit_event`). The engine keeps the last word
+on each window and sends `limits.updated` with all of them. Nothing is asked
+for on its own; a fresh Billable knows nothing until the next turn.
+
+```ts
+Limit = {
+  agent: "claude";
+  kind: string;               // "five_hour", "seven_day", "seven_day_opus", ... ("" unsaid)
+  status: "ok" | "warning" | "reached";
+  resetsAt: string | null;
+  used: number | null;        // 0 to 1, when the agent says
+  updatedAt: string;
+}
+Schedule = { threadId: string; text: string; at: string }
+```
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `limits.get` | `{}` | `{ limits: Limit[] }` |
+| `turn.schedule` | `{ threadId, text, at }` | `{ schedule: Schedule }` (one per chat; a new one replaces it; `at` within the next 8 days) |
+| `turn.unschedule` | `{ threadId }` | `{}` |
+| `schedules.list` | `{}` | `{ schedules: Schedule[] }` |
+
+Run when limits reset: a scheduled message is sent at its time exactly as if
+the person had sent it then (they asked for it). A chat still working waits
+for its turn to end. Schedules are kept in the engine's file; one found more
+than an hour late (Billable was closed at its time) isn't sent, and the chat
+gets an error item saying so.
+
+Mac keeper: while any turn runs, Billable holds `caffeinate -i` so the Mac
+doesn't sleep on its own (the display still can); it lets go when the last
+turn ends, and exits with Billable.
 
 ## Handoff when switching agents mid-chat
 

@@ -528,6 +528,12 @@ pub enum Event {
     FeedhqStatus { connected: bool, account: Option<String> },
     #[serde(rename = "memory.updated")]
     MemoryUpdated { project_id: String, text: String, updated_at: Option<String> },
+    /// The plan meter (features "limits"): every window last reported.
+    #[serde(rename = "limits.updated")]
+    LimitsUpdated { limits: Vec<crate::limits::Limit> },
+    /// Messages waiting for their time (features "schedule").
+    #[serde(rename = "schedules.updated")]
+    SchedulesUpdated { schedules: Vec<crate::limits::Schedule> },
 }
 
 // ---------- Method params ----------
@@ -643,6 +649,15 @@ pub struct TurnSendParams {
     pub effort: Option<Option<String>>,
     #[serde(default)]
     pub attachments: Vec<crate::attachments::AttachmentIn>,
+}
+
+/// turn.schedule: send `text` to the chat at `at` (features "schedule").
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnScheduleParams {
+    pub thread_id: String,
+    pub text: String,
+    pub at: String,
 }
 
 /// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
