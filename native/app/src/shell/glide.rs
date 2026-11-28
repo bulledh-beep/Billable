@@ -5,9 +5,9 @@
 //! real screens, live.
 //!
 //! How each part is drawn here:
-//! - Content HQ's page is a WKWebView, so it scales and fades with Core
+//! - FeedHQ's page is a WKWebView, so it scales and fades with Core
 //!   Animation on its own layer, around the icon, exactly as in Electron.
-//! - Billable's screen and Content HQ's suite bar are drawn by GPUI, which
+//! - Billable's screen and FeedHQ's suite bar are drawn by GPUI, which
 //!   can't scale a tree of elements: they cross-fade with the same timings,
 //!   without the scale.
 //! - The glow is a Core Animation radial gradient above everything (the web
@@ -42,11 +42,11 @@ impl SuiteApp {
     fn ix(self) -> usize {
         self as usize
     }
-    /// #ff9a1a / #1c9a8b
+    /// #ff9a1a / #2f6fed
     fn color(self) -> (u8, u8, u8) {
         match self {
             SuiteApp::Billable => (0xff, 0x9a, 0x1a),
-            SuiteApp::Content => (0x1c, 0x9a, 0x8b),
+            SuiteApp::Content => (0x2f, 0x6f, 0xed),
         }
     }
     fn mark(self) -> Art {
@@ -112,14 +112,14 @@ fn glow_at(t: f32) -> (f32, f32) {
 
 thread_local! {
     /// Where each app's icon in the switch on screen was last painted (the
-    /// Billable icon sits in Content HQ's bar, Content HQ's in the sidebar).
+    /// Billable icon sits in FeedHQ's bar, FeedHQ's in the sidebar).
     static ICONS: RefCell<[Option<Bounds<Pixels>>; 2]> = const { RefCell::new([None, None]) };
     static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last ground image, kept for the next move the same size.
     static GROUND: RefCell<Option<(String, Arc<Image>)>> = const { RefCell::new(None) };
 }
 
-/// Whether a move is under way (Content HQ leaves its page area clear).
+/// Whether a move is under way (FeedHQ leaves its page area clear).
 pub fn running() -> bool {
     RUNNING.with(|r| r.get())
 }
@@ -155,7 +155,7 @@ pub struct Glide {
     /// while, and the move shouldn't lose its opening to that).
     start: Option<Instant>,
     ground: Arc<Image>,
-    /// Content HQ's web view, until the clock starts and Core Animation has it.
+    /// FeedHQ's web view, until the clock starts and Core Animation has it.
     web: Option<native::Object>,
     native: Option<native::Native>,
     frames: u32,
@@ -165,7 +165,7 @@ pub struct Glide {
 impl Glide {
     /// Start a move to `to`, from its icon in the switch showing now. `None`
     /// under Reduce Motion or when the icon hasn't been laid out.
-    /// `web` is Content HQ's web view (already made and shown), if any.
+    /// `web` is FeedHQ's web view (already made and shown), if any.
     pub fn start(from: SuiteApp, to: SuiteApp, web: Option<native::Object>, t: &Theme, window: &mut Window, cx: &mut App) -> Option<Glide> {
         if from == to || cx.reduce_motion() || crate::motion::reduced() || native::system_reduces_motion() {
             return None;
@@ -277,8 +277,8 @@ impl Glide {
 fn ground_image(to: SuiteApp, x: f32, y: f32, w: f32, h: f32, t: &Theme, cx: &mut App) -> Arc<Image> {
     let base = match to {
         SuiteApp::Billable => t.bg,
-        SuiteApp::Content if t.dark => hex(0x0b1415),
-        SuiteApp::Content => hex(0xeef4f2),
+        SuiteApp::Content if t.dark => hex(0x070b14),
+        SuiteApp::Content => hex(0xeef2f8),
     };
     let ground = crate::theme::css_hex(mix(base, hex(0x000000), 0.94));
     let (r, g, b) = to.color();
@@ -301,7 +301,7 @@ fn ground_image(to: SuiteApp, x: f32, y: f32, w: f32, h: f32, t: &Theme, cx: &mu
     image
 }
 
-/// The parts Core Animation moves: Content HQ's web view and the glow.
+/// The parts Core Animation moves: FeedHQ's web view and the glow.
 pub mod native {
     use std::ffi::c_void;
 

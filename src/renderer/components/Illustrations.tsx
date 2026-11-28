@@ -386,7 +386,7 @@ export function Star({ className = '', color = '#FFC800' }: IconProps & { color?
   )
 }
 
-/** Content HQ: a clapperboard, for the content workspace. */
+/** FeedHQ: a clapperboard, for the content workspace. */
 export function IconContent({ className = '' }: IconProps) {
   return (
     <svg viewBox="0 0 32 32" aria-hidden="true" className={className}>

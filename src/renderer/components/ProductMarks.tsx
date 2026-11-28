@@ -1,9 +1,9 @@
 import { useId } from 'react'
 
 /**
- * The two apps' marks, the same drawings Content HQ uses
- * (src/components/brand in Content HQ): Billable's white alarm clock on an
- * orange tile, and Content HQ's calm face with a clapperboard cap on a black
+ * The two apps' marks, the same drawings FeedHQ uses
+ * (src/components/brand in FeedHQ): Billable's white alarm clock on an
+ * orange tile, and FeedHQ's HQ letters on a midnight blue
  * one. They sit side by side in the app switch. Decorative: the switch names
  * each app in words.
  */
@@ -56,34 +56,25 @@ export function ContentHQMark({ size = 18 }: { size?: number }) {
   return (
     <svg viewBox="0 0 512 512" width={size} height={size} aria-hidden="true" focusable="false" style={{ display: 'block' }}>
       <defs>
-        <linearGradient id={`${uid}-body`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stopColor="#232327" />
-          <stop offset="1" stopColor="#0a0a0b" />
+        <linearGradient id={`${uid}-body`} gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="512">
+          <stop offset="0" stopColor="#17233f" />
+          <stop offset="1" stopColor="#060a15" />
         </linearGradient>
         <linearGradient id={`${uid}-rim`} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0" stopColor="#ffffff" stopOpacity="0.22" />
           <stop offset="0.5" stopColor="#ffffff" stopOpacity="0.03" />
           <stop offset="1" stopColor="#ffffff" stopOpacity="0.06" />
         </linearGradient>
-        <clipPath id={`${uid}-slate`}>
-          <rect x="118" y="92" width="276" height="54" rx="14" />
-        </clipPath>
       </defs>
       <rect width="512" height="512" rx="120" fill={`url(#${uid}-body)`} />
       <rect x="2.5" y="2.5" width="507" height="507" rx="117.5" fill="none" stroke={`url(#${uid}-rim)`} strokeWidth="5" />
-      <g transform="translate(0 22)">
-        <g transform="rotate(-8 256 120)">
-          <rect x="118" y="92" width="276" height="54" rx="14" fill="#ffffff" />
-          <g clipPath={`url(#${uid}-slate)`} fill="#1c1c20">
-            <path d="M150 92h34l-30 54h-34z" />
-            <path d="M218 92h34l-30 54h-34z" />
-            <path d="M286 92h34l-30 54h-34z" />
-            <path d="M354 92h34l-30 54h-34z" />
-          </g>
+      <g transform="translate(-3 0)" fill="none" strokeLinecap="round" strokeLinejoin="round">
+        <g stroke="#ffffff" strokeWidth="50">
+          <path d="M112 190V322M206 190V322M112 256H206" />
+          <circle cx="338" cy="256" r="68" />
         </g>
-        <path d="M162 246a32 32 0 0 1 64 0v30q-32-16-64 0z" fill="#ffffff" />
-        <path d="M286 246a32 32 0 0 1 64 0v30q-32-16-64 0z" fill="#ffffff" />
-        <path d="M216 344q40 26 80 0" fill="none" stroke="#ffffff" strokeWidth="15" strokeLinecap="round" />
+        <path d="M370 290L414 334" stroke={`url(#${uid}-body)`} strokeWidth="82" />
+        <path d="M370 290L414 334" stroke="#4d8dff" strokeWidth="50" />
       </g>
     </svg>
   )

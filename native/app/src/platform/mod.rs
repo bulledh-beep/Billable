@@ -59,7 +59,7 @@ pub fn queue_link(url: String) {
 
 /// contenthq.ts: `billable://switch?to=billable|content` opens that side of
 /// the window. (`billable://connect` is only accepted from Billable's own
-/// Content HQ view, so it is handled there, not here.)
+/// FeedHQ view, so it is handled there, not here.)
 fn handle_links(cx: &mut App) {
     let links: Vec<String> = LINKS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     for url in links {
@@ -95,7 +95,7 @@ fn handle_links(cx: &mut App) {
     }
 }
 
-/// A `billable://connect?token=` link from Content HQ's own page in the
+/// A `billable://connect?token=` link from FeedHQ's own page in the
 /// window: hand the token to phone sync to confirm.
 pub fn phone_connect_from_view(token: String, _cx: &mut App) {
     PENDING_CONNECT.with(|p| *p.borrow_mut() = Some(token));

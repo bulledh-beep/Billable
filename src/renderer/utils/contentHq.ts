@@ -13,7 +13,7 @@ export function contentHqUrl(settings: any): string {
   }
 }
 
-// The one embedded Content HQ view, so the toolbar can drive it
+// The one embedded FeedHQ view, so the toolbar can drive it
 let current: WebviewTag | null = null
 export function registerContentHqView(view: WebviewTag | null) { current = view }
 export function contentHqView() { return current }

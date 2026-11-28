@@ -5,7 +5,7 @@ import { Mascot } from './Illustrations'
 import { contentHqUrl, registerContentHqView, CONTENT_HQ_NAV } from '../utils/contentHq'
 
 /**
- * Content HQ, the team content workspace, running inside Billable's window.
+ * FeedHQ, the team content workspace, running inside Billable's window.
  * It stays alive while you move around Billable, so you come back to where
  * you left it. It only loads once you first open it.
  */
@@ -67,12 +67,12 @@ export default function ContentHQView({ visible }: { visible: boolean }) {
           {state === 'loading' ? (
             <>
               <Mascot size={92} mood="wave" motion="bob" />
-              <p className="mt-3 text-[16px] font-semibold text-fg">Opening Content HQ…</p>
+              <p className="mt-3 text-[16px] font-semibold text-fg">Opening FeedHQ…</p>
             </>
           ) : (
             <>
               <Mascot size={92} mood="worried" />
-              <p className="mt-3 text-[17px] font-bold text-fg">Couldn't reach Content HQ</p>
+              <p className="mt-3 text-[17px] font-bold text-fg">Couldn't reach FeedHQ</p>
               <p className="mt-1 text-[13px] text-fg-3 max-w-[360px]">{error} Check your internet connection or the address in Settings.</p>
               <div className="flex gap-2 mt-4">
                 <button onClick={retry} className="btn-primary">Try again</button>

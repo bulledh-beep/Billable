@@ -1,8 +1,8 @@
 import * as db from './database'
 import type { TimerManager } from './timer-manager'
 
-// The copy of Billable that Content HQ shows on the phone (snapshot schema
-// version 1). Content HQ never does billing math, so every figure here comes
+// The copy of Billable that FeedHQ shows on the phone (snapshot schema
+// version 1). FeedHQ never does billing math, so every figure here comes
 // from the same queries Billable's own pages use. Client emails, addresses,
 // invoice lines and payment details stay on the Mac.
 
@@ -66,10 +66,10 @@ const money = (n: unknown) => {
 
 const hours = (n: unknown) => Math.max(0, Math.round((Number(n) || 0) * 100) / 100)
 const minutes = (n: unknown) => Math.min(1440, Math.max(0, Math.round((Number(n) || 0) * 100) / 100))
-/** Text that can be empty goes as null, as Content HQ's contract asks. */
+/** Text that can be empty goes as null, as FeedHQ's contract asks. */
 const note = (s: unknown) => String(s ?? '').trim().slice(0, MAX_NOTE) || null
 const id = (n: unknown) => String(n)
-/** Content HQ requires names to be non-empty and caps their length; one odd row must not stop every sync. */
+/** FeedHQ requires names to be non-empty and caps their length; one odd row must not stop every sync. */
 const label = (s: unknown, max: number, fallback: string) => (String(s ?? '').trim() || fallback).slice(0, max)
 
 const PROJECT_STATUSES = new Set(['active', 'paused', 'complete', 'archived'])

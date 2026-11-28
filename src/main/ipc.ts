@@ -21,11 +21,11 @@ import { checkForUpdates, downloadAndOpenUpdate, getCachedStatus, installUpdate,
 import { getProfileDbPath, getActiveProfileId as activeProfileId } from './profiles'
 
 export function registerIpcHandlers(timerManager: TimerManager) {
-  // ========== Content HQ ==========
+  // ========== FeedHQ ==========
   ipcMain.handle('contenthq:sign-out', () => signOutOfContentHq())
   ipcMain.handle('contenthq:open-in-browser', (_, url: string) => openContentUrlInBrowser(url))
 
-  // ========== Phone sync (through Content HQ) ==========
+  // ========== Phone sync (through FeedHQ) ==========
   ipcMain.handle('phone:status', () => getPhoneSyncStatus())
   ipcMain.handle('phone:confirm-connect', (_, requestId: string, accept: boolean) => confirmConnect(String(requestId), !!accept))
   ipcMain.handle('phone:disconnect', () => disconnectPhone())
