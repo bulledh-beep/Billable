@@ -55,10 +55,10 @@ def wait_response(request_id):
             return msg["response"]
 
 
-def finish(ok=True):
+def finish(ok=True, queued=0):
     if ok:
         out({"type": "result", "subtype": "success", "is_error": False, "result": "", "total_cost_usd": 0.0123,
-             "usage": {"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 7}})
+             "usage": {"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 7}, "queued_turn_count": queued})
     else:
         out({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": []})
 
@@ -193,6 +193,25 @@ while True:
     if "slow task" in asked:
         time.sleep(1)
         say(mid, "Finished " + asked.split(". ")[-1])
+        finish()
+        continue
+    if "steer me" in asked:
+        # A message sent mid-turn is folded into the running turn.
+        say(mid, "Working on it")
+        nxt = read()
+        while nxt.get("type") != "user":
+            nxt = read()
+        say(mid + "b", "Noted: " + nxt["message"]["content"])
+        finish()
+        continue
+    if "queue me" in asked:
+        # One it couldn't fold in runs straight after, in the same session.
+        say(mid, "Working on it")
+        nxt = read()
+        while nxt.get("type") != "user":
+            nxt = read()
+        finish(queued=1)
+        say(mid + "b", "Next: " + nxt["message"]["content"])
         finish()
         continue
     if "wait forever" in asked:

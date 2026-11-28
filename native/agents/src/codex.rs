@@ -308,6 +308,14 @@ pub fn turn_params(codex_thread: &str, text: &str, model: &str, effort: Option<&
     p
 }
 
+/// `turn/steer`: a message for the turn that's running, read at its next
+/// step without stopping it.
+pub fn steer_params(codex_thread: &str, codex_turn: &str, text: &str, images: &[std::path::PathBuf]) -> Value {
+    let mut input = vec![json!({"type": "text", "text": text})];
+    input.extend(images.iter().map(|p| json!({"type": "localImage", "path": p.to_string_lossy()})));
+    json!({"threadId": codex_thread, "expectedTurnId": codex_turn, "input": input})
+}
+
 /// What an approval's `native` id says: which kind and the request id.
 fn native_id(kind: &str, id: &Value) -> String {
     format!("{kind}|{id}")
@@ -414,7 +422,7 @@ pub fn map_notification(method: &str, p: &Value) -> Option<(String, DriverEvent)
                 _ => TurnStatus::Failed,
             };
             let error = turn.pointer("/error/message").and_then(Value::as_str).map(str::to_string);
-            DriverEvent::TurnDone { status, error: if status == TurnStatus::Failed { error.or(Some("Codex couldn't finish.".into())) } else { error }, usage: None }
+            DriverEvent::TurnDone { status, error: if status == TurnStatus::Failed { error.or(Some("Codex couldn't finish.".into())) } else { error }, usage: None, more: false }
         }
         _ => return None,
     };
@@ -494,7 +502,7 @@ mod tests {
         );
         assert_eq!(
             n("turn/completed", json!({"threadId":"c1","turn":{"id":"u","items":[],"status":"interrupted"}})),
-            Some(("c1".into(), DriverEvent::TurnDone { status: TurnStatus::Stopped, error: None, usage: None }))
+            Some(("c1".into(), DriverEvent::TurnDone { status: TurnStatus::Stopped, error: None, usage: None, more: false }))
         );
         assert!(matches!(
             n("turn/completed", json!({"threadId":"c1","turn":{"id":"u","items":[],"status":"failed","error":{"message":"usage limit"}}})),
@@ -541,6 +549,7 @@ mod tests {
         assert_eq!(p["cwd"], json!("/site"));
         assert!(p["developerInstructions"].as_str().unwrap().contains("wait_for_agents"));
         assert_eq!(turn_params("c1", "hi", "m", Some("high"), &[]), json!({"threadId":"c1","input":[{"type":"text","text":"hi"}],"model":"m","summary":"auto","effort":"high"}));
+        assert_eq!(steer_params("c1", "turn-2", "use blue", &[]), json!({"threadId":"c1","expectedTurnId":"turn-2","input":[{"type":"text","text":"use blue"}]}));
         let with = turn_params("c1", "hi", "m", None, &[std::path::PathBuf::from("/a/shot.png")]);
         assert_eq!(with["input"][1], json!({"type": "localImage", "path": "/a/shot.png"}));
         assert_eq!(parse_version("codex-cli 0.172.0\n").as_deref(), Some("0.172.0"));

@@ -235,11 +235,31 @@ fn chats_end_to_end_with_fake_agents() {
     assert_eq!(h.items(&tid).into_iter().filter(|i| i["kind"] == "tool" && i["tool"]["output"] == "a.txt").count(), 2);
     h.ok("thread.update", json!({"threadId": tid, "mode": "ask"}));
 
-    // A second message while one is running is refused; Stop ends the turn
+    // A message sent while it works goes into the running turn: shown at
+    // once, read at the agent's next step, nothing stopped
+    let mark = h.events.len();
+    let first = h.ok("turn.send", json!({"threadId": tid, "text": "steer me"}));
+    h.wait_event(mark, |e| e["type"] == "item.delta");
+    let steered = h.ok("turn.send", json!({"threadId": tid, "text": "use blue"}));
+    assert_eq!((steered["steered"].clone(), steered["turnId"].clone()), (json!(true), first["turnId"].clone()));
+    assert_eq!(steered["userItem"]["text"], "use blue");
+    assert_eq!(h.finished(mark, &tid)["status"], "done");
+    assert_eq!(h.events[mark..].iter().filter(|e| e["type"] == "turn.started").count(), 1);
+    let texts: Vec<String> = h.items(&tid).iter().rev().take(3).map(|i| i["text"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(texts, vec!["Noted: use blue", "use blue", "Working on it"]);
+    // One the agent couldn't fold in runs next, before the turn ends
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": tid, "text": "queue me"}));
+    h.wait_event(mark, |e| e["type"] == "item.delta");
+    h.ok("turn.send", json!({"threadId": tid, "text": "then the captions"}));
+    assert_eq!(h.finished(mark, &tid)["status"], "done");
+    assert_eq!(h.events[mark..].iter().filter(|e| e["type"] == "turn.finished").count(), 1);
+    assert_eq!(h.items(&tid).last().unwrap()["text"], "Next: then the captions");
+
+    // Stop ends the turn
     let mark = h.events.len();
     h.ok("turn.send", json!({"threadId": tid, "text": "wait forever"}));
     h.wait_event(mark, |e| e["type"] == "item.delta");
-    assert_eq!(h.call("turn.send", json!({"threadId": tid, "text": "again"}))["error"]["code"], "busy");
     h.ok("turn.stop", json!({"threadId": tid}));
     assert_eq!(h.finished(mark, &tid)["status"], "stopped");
     assert_eq!(h.ok("thread.get", json!({"threadId": tid}))["thread"]["status"], "idle");
@@ -357,7 +377,7 @@ fn folders_and_bulk_delete() {
         return;
     };
     let hello = h.ok("hello", json!({}));
-    assert_eq!(hello["features"], json!(["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes"]));
+    assert_eq!(hello["features"], json!(["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer"]));
 
     // Tools: the list comes from the agents' own config; computer use says what macOS allows.
     let tools = h.ok("tools.list", json!({}));

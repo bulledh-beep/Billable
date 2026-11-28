@@ -456,7 +456,7 @@ mod tests {
 
         s.insert_item(&item("i1", "new", ItemKind::User)).unwrap();
         let mut tool = item("i2", "new", ItemKind::Tool);
-        tool.tool = Some(ToolInfo { name: "Bash".into(), title: "Ran ls".into(), detail: None, status: ToolStatus::Running, output: None, feedhq: false, threads: vec![] });
+        tool.tool = Some(ToolInfo { name: "Bash".into(), title: "Ran ls".into(), detail: None, status: ToolStatus::Running, output: None, feedhq: false, threads: vec![], input: None });
         s.insert_item(&tool).unwrap();
         tool.tool.as_mut().unwrap().status = ToolStatus::Done;
         s.save_item(&tool).unwrap();

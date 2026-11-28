@@ -90,6 +90,8 @@ cost before it starts; it starts the jobs they keep.\n\
 recommendation instead of guessing or asking in prose.\n\
 - Then call wait_for_agents. Check what comes back yourself, follow up with message_agent when something is missing or \
 wrong, and finish with one short update: what's done, what's ready for the person to review, and anything that needs them.\n\
+- The person may write while you work. Their message reaches you mid-turn: answer it in a line, keep going, and change \
+course only if it asks you to. If it changes what a running job should do, pass it on with message_agent.\n\
 - When the person states a standing preference (always, never, how they like things), save it with remember.";
 
 /// Said to a job's agent.
@@ -205,7 +207,7 @@ They can drop jobs before starting it. Returns what they decided and the ids of 
             }));
             out.push(json!({
                 "name": "message_agent",
-                "description": "Send a follow-up to a job that has finished; it works on it in the background (wait_for_agents for the answer). Fails while the job is still busy.",
+                "description": "Send a job a message. A finished job works on it in the background (wait_for_agents for the answer); a running one reads it at its next step without stopping.",
                 "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "text": {"type": "string"}}, "required": ["id", "text"]}
             }));
             out.push(json!({

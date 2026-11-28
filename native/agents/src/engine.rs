@@ -66,7 +66,7 @@ pub enum PickKind {
 pub type FolderPicker = Arc<dyn Fn(PickKind, FolderAnswer) + Send + Sync>;
 
 /// The `features` this engine adds to protocol v1.
-pub const FEATURES: &[&str] = &["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes"];
+pub const FEATURES: &[&str] = &["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer"];
 /// At most this many chats per threads.delete.
 const MAX_BULK_DELETE: usize = 200;
 
@@ -137,6 +137,9 @@ enum Cmd {
     FolderPicked { to: ReplyTo, path: Option<PathBuf> },
     /// A message's uploads came down (or one didn't).
     Downloaded { begun: Box<Begun>, failed: Option<String> },
+    /// A mid-turn message is ready to go in (its uploads came down), or
+    /// Codex couldn't take it into the running turn (`missed`).
+    Steer { steer: Box<Steer>, missed: bool },
     /// An answer worked out off the engine thread.
     Answer { to: ReplyTo, result: Result<Value, ProtoError> },
     /// A Tools change or check finished (servers.rs): the list is sent again.
@@ -261,6 +264,17 @@ struct Turn {
     lookup: bool,
     /// The message's images, for the agent's own image inputs.
     images: Vec<PathBuf>,
+    /// The agent has its prompt (uploads are down): a message sent now can
+    /// go straight into the running turn.
+    started: bool,
+}
+
+/// A message sent while its chat was working, on its way into the turn.
+struct Steer {
+    thread: String,
+    turn_id: String,
+    prompt: String,
+    images: Vec<PathBuf>,
 }
 
 /// An ask_person or propose_plan call, answered when the person picks on
@@ -334,6 +348,9 @@ struct State {
     codex_starting: bool,
     /// Threads waiting for the Codex server: (thread, prompt).
     codex_queue: Vec<(String, String)>,
+    /// Messages sent mid-turn that the agent couldn't take in its running
+    /// turn: they start the next one the moment it ends.
+    followups: HashMap<String, Vec<(String, Vec<PathBuf>)>>,
     next_gen: u64,
     sign_ins: HashMap<String, (String, Instant)>,
     stopping: bool,
@@ -467,6 +484,7 @@ impl State {
             codex: None,
             codex_starting: false,
             codex_queue: Vec::new(),
+            followups: HashMap::new(),
             next_gen: 0,
             sign_ins: HashMap::new(),
             stopping: false,
@@ -634,6 +652,13 @@ impl State {
                     self.finish_turn(&begun.thread, TurnStatus::Failed, Some(e), None);
                 }
             },
+            Cmd::Steer { steer, missed } => {
+                if missed {
+                    self.follow_up_later(*steer);
+                } else {
+                    self.deliver_steer(*steer);
+                }
+            }
             Cmd::Answer { to, result } => self.reply(&to, result),
             Cmd::ToolsDone { to, cwd, result } => {
                 let result = result.map_err(ProtoError::failed).map(|checked| {
@@ -1141,6 +1166,11 @@ impl State {
         if self.worker_queue.iter().any(|(_, w, _)| *w == p.thread_id) {
             return Err(ProtoError::new(ErrorCode::Busy, "This helper is waiting to start. Stop it or wait for it to finish."));
         }
+        if self.turns.contains_key(&p.thread_id) {
+            let (turn_id, user) = self.steer(p)?;
+            self.reply(to, Ok(json!({ "turnId": turn_id, "userItem": user, "steered": true })));
+            return Ok(());
+        }
         let begun = self.begin_turn(p)?;
         self.reply(to, Ok(json!({ "turnId": begun.turn_id, "userItem": begun.user })));
         self.launch(begun);
@@ -1228,9 +1258,135 @@ impl State {
                 parent: t.parent_id.clone(),
                 lookup: t.worker_kind == Some(WorkerKind::Lookup),
                 images: attachments::images(&attached.shown),
+                started: false,
             },
         );
         Ok(Begun { thread: t.id, turn_id, user, prompt, session, downloads: attached.downloads })
+    }
+
+    /// A message for a chat that's working: shown at once, and sent into
+    /// the running turn so the agent reads it at its next step without
+    /// stopping. The model and agent it was sent with apply next turn.
+    fn steer(&mut self, p: TurnSendParams) -> Result<(String, Item), ProtoError> {
+        let mut t = self.thread(&p.thread_id)?;
+        let text = p.text.trim().to_string();
+        if text.is_empty() && p.attachments.is_empty() {
+            return Err(ProtoError::bad_request("Write a message first."));
+        }
+        let Some(turn_id) = self.turns.get(&t.id).map(|turn| turn.id.clone()) else {
+            return Err(ProtoError::new(ErrorCode::Busy, "This chat is still working. Stop it or wait for it to finish."));
+        };
+        let attached = attachments::prepare(&p.attachments, &self.attachments_dir(&t.id)).map_err(ProtoError::bad_request)?;
+        let shown = (!attached.shown.is_empty()).then(|| attached.shown.clone());
+        let user = self.add_item(&t.id, Some(&turn_id), ItemKind::User, Some(text.clone()), |i| i.attachments = shown);
+        let said = p.text.trim();
+        t.preview = one_line(if said.is_empty() { attached.shown.first().map(|a| a.name.as_str()).unwrap_or("") } else { said }, 140);
+        t.updated_at = now_iso();
+        self.save_thread(&t);
+        let steer = Steer { thread: t.id.clone(), turn_id: turn_id.clone(), prompt: attachments::prompt_with(&text, &attached.shown), images: attachments::images(&attached.shown) };
+        if attached.downloads.is_empty() {
+            self.deliver_steer(steer);
+        } else {
+            let (tx, downloads) = (self.tx.clone(), attached.downloads);
+            std::thread::spawn(move || {
+                let failed = downloads.iter().find_map(|(url, dest)| attachments::download(url, dest).err());
+                if let Some(e) = failed {
+                    eprintln!("[agents] a mid-turn upload didn't come down: {e}");
+                }
+                let _ = tx.send(Cmd::Steer { steer: Box::new(steer), missed: false });
+            });
+        }
+        Ok((turn_id, user))
+    }
+
+    /// Into the running turn: Claude Code folds a message written to its
+    /// stdin into the turn at the next step; Codex takes `turn/steer`. When
+    /// neither can (it hasn't started, or Codex refuses), the message
+    /// starts the next turn instead.
+    fn deliver_steer(&mut self, steer: Steer) {
+        let Some(turn) = self.turns.get(&steer.thread).filter(|t| t.id == steer.turn_id) else {
+            return self.follow_up_later(steer);
+        };
+        if !turn.started {
+            return self.follow_up_later(steer);
+        }
+        if turn.agent == claude::AGENT_ID {
+            let sent = self.claude.get_mut(&steer.thread).and_then(|r| r.session.alive().then(|| r.session.send(&steer.prompt, &steer.images)));
+            if !matches!(sent, Some(Ok(()))) {
+                self.follow_up_later(steer);
+            }
+            return;
+        }
+        let codex_turn = turn.codex_turn.clone();
+        let target = self.codex.as_ref().and_then(|c| c.loaded.get(&steer.thread).map(|ct| (c.server.peer.clone(), ct.clone())));
+        let (Some(codex_turn), Some((peer, codex_thread))) = (codex_turn, target) else {
+            return self.follow_up_later(steer);
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let params = codex::steer_params(&codex_thread, &codex_turn, &steer.prompt, &steer.images);
+            if peer.request("turn/steer", params, codex::REQUEST_TIMEOUT).is_err() {
+                let _ = tx.send(Cmd::Steer { steer: Box::new(steer), missed: true });
+            }
+        });
+    }
+
+    /// Hold a message for the next turn; if the chat stopped working
+    /// meanwhile, start that turn now.
+    fn follow_up_later(&mut self, steer: Steer) {
+        if self.turns.contains_key(&steer.thread) {
+            self.followups.entry(steer.thread).or_default().push((steer.prompt, steer.images));
+        } else {
+            let thread = steer.thread.clone();
+            self.follow_up(&thread, vec![(steer.prompt, steer.images)]);
+        }
+    }
+
+    /// A turn for messages already on screen (sent while the last one
+    /// worked): no new user item, same agent and model.
+    fn follow_up(&mut self, thread: &str, messages: Vec<(String, Vec<PathBuf>)>) {
+        let Ok(Some(mut t)) = self.store.thread(thread) else {
+            return;
+        };
+        let text = messages.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>().join("\n\n");
+        let images: Vec<PathBuf> = messages.into_iter().flat_map(|(_, i)| i).collect();
+        let turn_id = new_id("u");
+        t.status = ThreadStatus::Running;
+        t.review_at = None;
+        t.updated_at = now_iso();
+        self.save_thread(&t);
+        let session = self.store.session(thread, &t.agent).ok().flatten();
+        let prompt = match session {
+            Some(_) => text,
+            None => {
+                let history = self.store.items(thread).unwrap_or_default();
+                handoff::build(&history, &|a, m| self.speaker(a, m), &text)
+            }
+        };
+        self.turns.insert(
+            thread.to_string(),
+            Turn {
+                id: turn_id.clone(),
+                agent: t.agent.clone(),
+                model: t.model.clone(),
+                effort: t.effort.clone(),
+                keys: HashMap::new(),
+                live: HashMap::new(),
+                denied: Vec::new(),
+                outputs: 0,
+                usage: None,
+                error: None,
+                stop_at: None,
+                resumed: session.is_some(),
+                codex_turn: None,
+                parent: t.parent_id.clone(),
+                lookup: t.worker_kind == Some(WorkerKind::Lookup),
+                images,
+                started: false,
+            },
+        );
+        self.emit(Event::TurnStarted { thread_id: thread.to_string(), turn_id });
+        self.start_agent(thread, &prompt, session);
     }
 
     fn launch(&mut self, mut b: Begun) {
@@ -1293,6 +1449,9 @@ impl State {
             return;
         };
         let (agent, model, effort) = (turn.agent.clone(), turn.model.clone(), turn.effort.clone());
+        if let Some(t) = self.turns.get_mut(thread) {
+            t.started = true;
+        }
         let cwd = match self.work_dir(thread) {
             Ok(c) => c,
             Err(e) => return self.finish_turn(thread, TurnStatus::Failed, Some(e), None),
@@ -1618,7 +1777,8 @@ impl State {
                         }
                     }
                 }
-                item.tool = Some(ToolInfo { feedhq: tools::is_feedhq(&name), name, title, detail, status, output, threads });
+                let shown = tools::shown_input(&name, &input);
+                item.tool = Some(ToolInfo { feedhq: tools::is_feedhq(&name), name, title, detail, status, output, threads, input: shown });
                 self.update_item(&item);
             }
             DriverEvent::ToolFinished { key, output, failed, declined } => {
@@ -1664,7 +1824,13 @@ impl State {
                     t.error = Some(m);
                 }
             }
-            DriverEvent::TurnDone { status, error, usage } => self.finish_turn(thread, status, error, usage),
+            // Messages sent while it worked are still queued: the turn goes on.
+            DriverEvent::TurnDone { status: TurnStatus::Done, usage, more: true, .. } => {
+                if let Some(t) = self.turns.get_mut(thread) {
+                    t.usage = usage.or(t.usage.take());
+                }
+            }
+            DriverEvent::TurnDone { status, error, usage, .. } => self.finish_turn(thread, status, error, usage),
             DriverEvent::Exited { error } => {
                 let agent = self.turns.get(thread).map(|t| t.agent.clone()).unwrap_or_default();
                 let name = self.agent(&agent).map(|a| a.name.clone()).unwrap_or_else(|| "The agent".into());
@@ -1902,6 +2068,14 @@ impl State {
             let _ = a.reply.send(Err("The turn ended before the person answered.".into()));
         }
         self.emit(Event::TurnFinished { thread_id: thread.to_string(), turn_id: turn.id.clone(), status, error, usage: usage.or(turn.usage) });
+        // Messages the agent couldn't take mid-turn start the next turn now
+        // (Stop drops them: they stay on screen, unsent).
+        if let Some(waiting) = self.followups.remove(thread) {
+            if status != TurnStatus::Stopped && !waiting.is_empty() {
+                self.follow_up(thread, waiting);
+                return;
+            }
+        }
         match &turn.parent {
             // A worker's slot is free for the next one waiting.
             Some(parent) => {
@@ -2439,8 +2613,16 @@ impl State {
         if text.is_empty() {
             return Err("Write a message first.".into());
         }
-        if self.worker_busy(&id) {
-            return Err("busy: That job is still working. Wait for it first.".into());
+        // A job that's working reads it at its next step; one still
+        // waiting for a slot gets it with its task.
+        if self.turns.contains_key(&id) {
+            self.steer(TurnSendParams { thread_id: id, text, agent: None, model: None, effort: None, attachments: Vec::new() }).map_err(|e| e.message)?;
+            return Ok(json!({ "ok": true, "delivered": "into its running turn" }));
+        }
+        if let Some((_, _, queued)) = self.worker_queue.iter_mut().find(|(_, w, _)| *w == id) {
+            queued.push_str("\n\n");
+            queued.push_str(&text);
+            return Ok(json!({ "ok": true, "delivered": "with its task" }));
         }
         let lookup = self.store.thread(&id).ok().flatten().is_some_and(|w| w.worker_kind == Some(WorkerKind::Lookup));
         self.worker_queue.push_back((o.id.clone(), id.clone(), text));
