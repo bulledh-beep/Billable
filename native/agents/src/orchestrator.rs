@@ -55,6 +55,9 @@ pub const ASK_WAIT_SECS: u64 = 1500;
 pub const ANSWER_CHARS: usize = 8000;
 /// Project memory is kept short: it goes into every chat's instructions.
 pub const MEMORY_CHARS: usize = 6000;
+/// Why a wait_for_agents call came back early: the person wrote.
+pub const PERSON_WROTE: &str = "The person just wrote to you; their message follows. Answer them in a line or two, act on it \
+if it asks for something, then call wait_for_agents again for the jobs still working.";
 /// A queued worker's preview.
 pub const WAITING_PREVIEW: &str = "Waiting to start";
 
@@ -88,8 +91,15 @@ Start each task with a one-line reason for the model and effort.\n\
 cost before it starts; it starts the jobs they keep.\n\
 - When a choice changes what the person gets, or a step can't be undone, call ask_person with 2 to 4 options and your \
 recommendation instead of guessing or asking in prose.\n\
-- Then call wait_for_agents. Check what comes back yourself, follow up with message_agent when something is missing or \
-wrong, and finish with one short update: what's done, what's ready for the person to review, and anything that needs them.\n\
+- Then call wait_for_agents. With two or more jobs, or any that will take a while, pass mode \"each\": it returns as each \
+one lands, so you can tell the person in a line what came back and what's still going, then wait again. Say what a result \
+means; never paste a job's answer.\n\
+- Check what comes back yourself (read the files a job changed, open a page it cites when it matters), and follow up with \
+message_agent when something is missing or wrong.\n\
+- Finish with one update the person can act on, short and plain, in this order: the answer or outcome in a sentence or two; \
+what was found, as a few bullets, each naming where it came from (a file, a page link, or the job); how sure you are and \
+why, when it isn't certain; what's ready for them to review and what needs them; and the next step you'd take. Leave out \
+any part that's empty, and leave out how the work was done.\n\
 - The person may write while you work. Their message reaches you mid-turn: answer it in a line, keep going, and change \
 course only if it asks you to. If it changes what a running job should do, pass it on with message_agent.\n\
 - When the person states a standing preference (always, never, how they like things), save it with remember.";
@@ -99,7 +109,8 @@ pub const JOB: &str = "You are a job, started by this project's coordinator. The
 directly; follow them over the original task. Your tools are mcp__billable__*.\n\
 - If you reach a choice only the person can make, call ask_person with 2 to 4 options and your recommendation.\n\
 - When your work is ready for the person to check, call ready_for_review with a one-line summary, then end with a short \
-report of what you changed and anything left open.\n\
+report: what you did or found, the files you changed or the sources you used, anything you're unsure of, and what's left \
+open.\n\
 - When the person states a standing preference, save it with remember.";
 
 /// Said to any other Mac chat's agent.
@@ -108,8 +119,8 @@ and your recommendation instead of asking in prose.";
 
 /// Said to a lookup's agent (it gets no billable server).
 pub const LOOKUP: &str = "You are a quick read-only lookup for a coordinator. Read files, search them and the web, and answer; \
-never change a file or anything in FeedHQ, and don't ask the person anything. Answer in a few short lines, and name the \
-file or page each fact came from.";
+never change a file or anything in FeedHQ, and don't ask the person anything. Answer in a few short lines: the answer \
+first, then each fact with the file or page it came from. Say plainly what you couldn't confirm.";
 
 /// A chat's instructions after the usual note: its seat's guidance and
 /// the project's memory.
@@ -202,8 +213,12 @@ They can drop jobs before starting it. Returns what they decided and the ids of 
             }));
             out.push(json!({
                 "name": "wait_for_agents",
-                "description": format!("Wait until the jobs finish (or the timeout passes) and get each one's status and final answer. Status is queued, running, waiting (needs the person), review (ready for the person to check), done, stopped, failed or not_started. Default timeout {DEFAULT_WAIT_SECS} seconds, at most {MAX_WAIT_SECS}."),
-                "inputSchema": {"type": "object", "properties": {"ids": ids, "timeoutSeconds": {"type": "number", "minimum": 1, "maximum": MAX_WAIT_SECS}}}
+                "description": format!("Wait until the jobs finish (or the timeout passes) and get each one's status and final answer. Status is queued, running, waiting (needs the person), review (ready for the person to check), done, stopped, failed or not_started. Default timeout {DEFAULT_WAIT_SECS} seconds, at most {MAX_WAIT_SECS}. If the person writes to you meanwhile, it returns at once with a note so you can answer them."),
+                "inputSchema": {"type": "object", "properties": {
+                    "ids": ids,
+                    "timeoutSeconds": {"type": "number", "minimum": 1, "maximum": MAX_WAIT_SECS},
+                    "mode": {"type": "string", "enum": ["all", "each"], "description": "all (the default): return when every job is done. each: return as soon as one finishes or needs the person, with `new` naming them; call again for the rest."}
+                }}
             }));
             out.push(json!({
                 "name": "message_agent",

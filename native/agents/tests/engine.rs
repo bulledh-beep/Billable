@@ -549,6 +549,30 @@ fn orchestrator_runs_workers() {
     let other = url.rsplit_once('/').unwrap().0.to_string() + "/" + &ids[0];
     assert_eq!(mcp_call(&other, &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_agents","arguments":{}}}))["result"]["isError"], true);
 
+    // The person writes while the lead waits on a job: the wait lets go
+    // with a note, and the lead answers in the same turn
+    let lead3 = id_of(&h.ok("thread.create", json!({"agent": "claude", "model": "opus", "role": "orchestrator"})));
+    let said = |h: &mut Harness, start: &str| h.items(&lead3).iter().filter_map(|i| i["text"].as_str().map(str::to_string)).rfind(|t| t.starts_with(start)).unwrap_or_default();
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": lead3, "text": "listen while waiting"}));
+    while !h.events[mark..].iter().any(|e| e["type"] == "turn.started" && e["threadId"] != json!(lead3)) {
+        let at = h.events.len();
+        h.wait_event(at, |_| true);
+    }
+    // Let the lead park in its wait before writing
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let steered = h.ok("turn.send", json!({"threadId": lead3, "text": "how is it going?"}));
+    assert_eq!(steered["steered"], true);
+    assert_eq!(h.finished(mark, &lead3)["status"], "done");
+    assert_eq!(said(&mut h, "Heard"), "Heard how is it going?; 1 still working; told: The person just wrote to");
+
+    // Mode "each": back as soon as the first job lands
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": lead3, "text": "report each"}));
+    assert_eq!(h.finished(mark, &lead3)["status"], "done");
+    assert_eq!(said(&mut h, "Landed"), "Landed Quick, 1 still working");
+    h.ok("thread.delete", json!({"threadId": lead3}));
+
     // Stop on the lead stops its helpers and answers its wait
     let lead2 = id_of(&h.ok("thread.create", json!({"agent": "claude", "model": "opus", "role": "orchestrator"})));
     let mark = h.events.len();

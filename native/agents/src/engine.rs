@@ -294,6 +294,10 @@ struct Wait {
     ids: Vec<String>,
     until: Instant,
     reply: Sender<Result<Value, String>>,
+    /// Mode "each": answer as soon as one more worker lands.
+    each: bool,
+    /// Workers that had already landed when the wait began.
+    seen: Vec<String>,
 }
 
 /// A turn ready to start (turn.send, or an orchestrator's worker).
@@ -1304,6 +1308,11 @@ impl State {
     /// neither can (it hasn't started, or Codex refuses), the message
     /// starts the next turn instead.
     fn deliver_steer(&mut self, steer: Steer) {
+        // A coordinator parked in wait_for_agents would read this only when
+        // its jobs are done: let the wait go so it answers now.
+        if self.waits.iter().any(|w| w.orchestrator == steer.thread) {
+            self.answer_waits_with(&steer.thread, Some(orchestrator::PERSON_WROTE));
+        }
         let Some(turn) = self.turns.get(&steer.thread).filter(|t| t.id == steer.turn_id) else {
             return self.follow_up_later(steer);
         };
@@ -2132,8 +2141,9 @@ impl State {
                 Err(e) => Err(e),
             },
             "wait_for_agents" => match coordinator(Ok(Value::Null)).and_then(|_| self.begin_wait(&t, &args)) {
-                Ok(wait) => {
-                    self.waits.push(Wait { orchestrator: t.id.clone(), ids: wait.0, until: wait.1, reply });
+                Ok((ids, until, each)) => {
+                    let seen = ids.iter().filter(|id| self.landed(id)).cloned().collect();
+                    self.waits.push(Wait { orchestrator: t.id.clone(), ids, until, reply, each, seen });
                     self.check_waits();
                     return;
                 }
@@ -2599,10 +2609,15 @@ impl State {
         Ok(out)
     }
 
-    fn begin_wait(&self, o: &Thread, args: &Value) -> Result<(Vec<String>, Instant), String> {
+    fn begin_wait(&self, o: &Thread, args: &Value) -> Result<(Vec<String>, Instant, bool), String> {
         let ids = self.worker_ids(&o.id, args.get("ids"))?;
         let secs = args.get("timeoutSeconds").and_then(Value::as_f64).map(|s| s.clamp(1.0, orchestrator::MAX_WAIT_SECS as f64)).unwrap_or(orchestrator::DEFAULT_WAIT_SECS as f64);
-        Ok((ids, Instant::now() + Duration::from_secs_f64(secs)))
+        let each = match args.get("mode").and_then(Value::as_str) {
+            None | Some("all") => false,
+            Some("each") => true,
+            Some(other) => return Err(format!("Unknown mode \"{other}\"; use \"all\" or \"each\".")),
+        };
+        Ok((ids, Instant::now() + Duration::from_secs_f64(secs), each))
     }
 
     fn message_agent(&mut self, o: &Thread, args: &Value) -> Result<Value, String> {
@@ -2746,22 +2761,56 @@ impl State {
         Value::Array(rows.collect())
     }
 
-    /// Answer the waits whose workers are all done, or whose time is up.
-    fn check_waits(&mut self) {
-        let now = Instant::now();
-        let (ready, keep): (Vec<Wait>, Vec<Wait>) = std::mem::take(&mut self.waits).into_iter().partition(|w| now >= w.until || w.ids.iter().all(|id| !self.worker_busy(id)));
-        self.waits = keep;
-        for w in ready {
-            let _ = w.reply.send(Ok(self.wait_result(&w.ids)));
+    /// Whether a worker has come back: finished, stopped, or waiting on
+    /// the person. Gone counts too.
+    fn landed(&self, id: &str) -> bool {
+        match self.store.thread(id).ok().flatten() {
+            Some(w) => !matches!(self.worker_status(&w), "queued" | "running"),
+            None => true,
         }
     }
 
-    /// Answer an orchestrator's waits now, with where its workers are.
+    /// What a wait answers: the rows alone for a plain wait, or, for mode
+    /// "each" and a wait the person cut short, the rows with which workers
+    /// are new since it began, how many still work, and why it's back.
+    fn wait_reply(&self, w: &Wait, note: Option<&str>) -> Value {
+        let rows = self.wait_result(&w.ids);
+        if !w.each && note.is_none() {
+            return rows;
+        }
+        let new: Vec<&String> = w.ids.iter().filter(|id| !w.seen.contains(id) && self.landed(id)).collect();
+        let working = w.ids.iter().filter(|id| !self.landed(id)).count();
+        let mut out = json!({ "jobs": rows, "new": new, "stillWorking": working });
+        if let Some(note) = note {
+            out["note"] = json!(note);
+        }
+        out
+    }
+
+    /// Answer the waits whose workers are all done, or whose time is up;
+    /// a mode "each" wait as soon as one more lands.
+    fn check_waits(&mut self) {
+        let now = Instant::now();
+        let waits = std::mem::take(&mut self.waits);
+        let ready_now = |w: &Wait| now >= w.until || w.ids.iter().all(|id| !self.worker_busy(id)) || (w.each && w.ids.iter().any(|id| !w.seen.contains(id) && self.landed(id)));
+        let (ready, keep): (Vec<Wait>, Vec<Wait>) = waits.into_iter().partition(ready_now);
+        self.waits = keep;
+        for w in ready {
+            let _ = w.reply.send(Ok(self.wait_reply(&w, None)));
+        }
+    }
+
+    /// Answer an orchestrator's waits now, with where its workers are
+    /// (and why, when `note` says).
     fn answer_waits_of(&mut self, orchestrator: &str) {
+        self.answer_waits_with(orchestrator, None);
+    }
+
+    fn answer_waits_with(&mut self, orchestrator: &str, note: Option<&str>) {
         let (mine, keep): (Vec<Wait>, Vec<Wait>) = std::mem::take(&mut self.waits).into_iter().partition(|w| w.orchestrator == orchestrator);
         self.waits = keep;
         for w in mine {
-            let _ = w.reply.send(Ok(self.wait_result(&w.ids)));
+            let _ = w.reply.send(Ok(self.wait_reply(&w, note)));
         }
     }
 

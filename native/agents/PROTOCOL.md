@@ -229,7 +229,7 @@ session a second MCP server, `billable` (same local relay, path
 | Tool | Input | Returns |
 | --- | --- | --- |
 | `start_agents` | `{ agents: [{ title, task, agent?: "claude" \| "codex", model?, effort? }] }` (1 to 6) | `[{ id, title, agent, model, effort }]` at once; the workers run in the background |
-| `wait_for_agents` | `{ ids?: string[], timeoutSeconds?: number }` (default all, 600 s, max 1,800) | `[{ id, title, status, answer }]`; `answer` = the worker's last assistant text, trimmed to 8,000 chars |
+| `wait_for_agents` | `{ ids?: string[], timeoutSeconds?: number, mode?: "all" \| "each" }` (default all ids, mode all, 600 s, max 1,800) | `[{ id, title, status, answer }]`; `answer` = the worker's last assistant text, trimmed to 8,000 chars. Mode `each` returns as soon as one more worker lands (finished, stopped or waiting on the person) as `{ jobs: [...rows], new: [ids], stillWorking }`. If the person writes to the coordinator mid-wait (see Steering), the wait returns at once in that same shape plus `note`, so the coordinator can answer them and wait again |
 | `message_agent` | `{ id, text }` | `{ ok, delivered? }` (a follow-up turn in that worker; one that's running reads it at its next step, one waiting for a slot gets it with its task) |
 | `list_agents` | `{}` | `[{ id, title, agent, model, effort, status }]` |
 | `stop_agents` | `{ ids?: string[] }` | `{ ok }` |

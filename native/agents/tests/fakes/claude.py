@@ -129,6 +129,31 @@ def orchestrate(mid, hang):
     finish()
 
 
+def listen(mid):
+    # The person writes while the lead waits: the wait lets go at once.
+    rpc("tools/list", {})
+    tool(mid, "start_agents", {"agents": [{"title": "Hang 1", "task": "wait forever 1"}]})
+    waited = tool(mid, "wait_for_agents", {"timeoutSeconds": 60})
+    nxt = read()
+    while nxt.get("type") != "user":
+        nxt = read()
+    say(mid + "b", "Heard %s; %d still working; told: %s" % (nxt["message"]["content"], waited["stillWorking"], waited["note"][:24]))
+    tool(mid, "stop_agents", {})
+    finish()
+
+
+def each(mid):
+    # Mode "each" comes back as the first job lands, then again for the rest.
+    rpc("tools/list", {})
+    tool(mid, "start_agents", {"agents": [{"title": "Quick", "task": "Quick lookup, low effort. slow task 1", "effort": "low"},
+                                          {"title": "Hang", "task": "wait forever 2"}]})
+    first = tool(mid, "wait_for_agents", {"timeoutSeconds": 60, "mode": "each"})
+    titles = {j["id"]: j["title"] for j in first["jobs"]}
+    say(mid + "a", "Landed %s, %d still working" % (", ".join(titles[i] for i in first["new"]), first["stillWorking"]))
+    tool(mid, "stop_agents", {})
+    finish()
+
+
 def plan(mid):
     rpc("tools/list", {})
     decided = tool(mid, "propose_plan", {"summary": "Build it in two parts", "agents": [
@@ -167,6 +192,12 @@ while True:
         out({"type": "system", "subtype": "init", "session_id": session})
         announced = True
     mid = "msg_%d" % turns
+    if "listen while waiting" in asked and billable_url():
+        listen(mid)
+        continue
+    if "report each" in asked and billable_url():
+        each(mid)
+        continue
     if "orchestrate" in asked and billable_url():
         orchestrate(mid, "hang" in asked)
         continue
