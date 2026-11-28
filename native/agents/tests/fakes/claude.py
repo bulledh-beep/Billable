@@ -55,10 +55,10 @@ def wait_response(request_id):
             return msg["response"]
 
 
-def finish(ok=True):
+def finish(ok=True, queued=0):
     if ok:
         out({"type": "result", "subtype": "success", "is_error": False, "result": "", "total_cost_usd": 0.0123,
-             "usage": {"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 7}})
+             "usage": {"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 7}, "queued_turn_count": queued})
     else:
         out({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": []})
 
@@ -129,6 +129,31 @@ def orchestrate(mid, hang):
     finish()
 
 
+def listen(mid):
+    # The person writes while the lead waits: the wait lets go at once.
+    rpc("tools/list", {})
+    tool(mid, "start_agents", {"agents": [{"title": "Hang 1", "task": "wait forever 1"}]})
+    waited = tool(mid, "wait_for_agents", {"timeoutSeconds": 60})
+    nxt = read()
+    while nxt.get("type") != "user":
+        nxt = read()
+    say(mid + "b", "Heard %s; %d still working; told: %s" % (nxt["message"]["content"], waited["stillWorking"], waited["note"][:24]))
+    tool(mid, "stop_agents", {})
+    finish()
+
+
+def each(mid):
+    # Mode "each" comes back as the first job lands, then again for the rest.
+    rpc("tools/list", {})
+    tool(mid, "start_agents", {"agents": [{"title": "Quick", "task": "Quick lookup, low effort. slow task 1", "effort": "low"},
+                                          {"title": "Hang", "task": "wait forever 2"}]})
+    first = tool(mid, "wait_for_agents", {"timeoutSeconds": 60, "mode": "each"})
+    titles = {j["id"]: j["title"] for j in first["jobs"]}
+    say(mid + "a", "Landed %s, %d still working" % (", ".join(titles[i] for i in first["new"]), first["stillWorking"]))
+    tool(mid, "stop_agents", {})
+    finish()
+
+
 def plan(mid):
     rpc("tools/list", {})
     decided = tool(mid, "propose_plan", {"summary": "Build it in two parts", "agents": [
@@ -167,6 +192,12 @@ while True:
         out({"type": "system", "subtype": "init", "session_id": session})
         announced = True
     mid = "msg_%d" % turns
+    if "listen while waiting" in asked and billable_url():
+        listen(mid)
+        continue
+    if "report each" in asked and billable_url():
+        each(mid)
+        continue
     if "orchestrate" in asked and billable_url():
         orchestrate(mid, "hang" in asked)
         continue
@@ -193,6 +224,25 @@ while True:
     if "slow task" in asked:
         time.sleep(1)
         say(mid, "Finished " + asked.split(". ")[-1])
+        finish()
+        continue
+    if "steer me" in asked:
+        # A message sent mid-turn is folded into the running turn.
+        say(mid, "Working on it")
+        nxt = read()
+        while nxt.get("type") != "user":
+            nxt = read()
+        say(mid + "b", "Noted: " + nxt["message"]["content"])
+        finish()
+        continue
+    if "queue me" in asked:
+        # One it couldn't fold in runs straight after, in the same session.
+        say(mid, "Working on it")
+        nxt = read()
+        while nxt.get("type") != "user":
+            nxt = read()
+        finish(queued=1)
+        say(mid + "b", "Next: " + nxt["message"]["content"])
         finish()
         continue
     if "wait forever" in asked:

@@ -33,7 +33,9 @@ pub enum DriverEvent {
     Commands(Vec<String>),
     /// A problem worth showing that doesn't end the turn by itself.
     Error(String),
-    TurnDone { status: TurnStatus, error: Option<String>, usage: Option<Usage> },
+    /// A turn's result. `more`: messages sent while it worked still wait,
+    /// so another result follows in the same turn.
+    TurnDone { status: TurnStatus, error: Option<String>, usage: Option<Usage>, more: bool },
     /// The process ended.
     Exited { error: Option<String> },
 }

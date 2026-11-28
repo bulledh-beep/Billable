@@ -172,6 +172,16 @@ pub fn describe(name: &str, input: &Value) -> (String, Option<String>) {
     }
 }
 
+/// The input an MCP or FeedHQ call is shown with, as fields: an object of
+/// a readable size. Billable's own tools have their own cards.
+pub fn shown_input(name: &str, input: &Value) -> Option<Value> {
+    if !name.starts_with("mcp__") || name.starts_with(crate::orchestrator::TOOL_PREFIX) {
+        return None;
+    }
+    let fields = input.as_object().is_some_and(|o| !o.is_empty());
+    (fields && input.to_string().len() <= 8000).then(|| input.clone())
+}
+
 /// `(title, detail)` for an approval card.
 pub fn approval(name: &str, input: &Value) -> (String, String) {
     let detail = |v: Option<&str>| cut(v.unwrap_or(""), 2000);
@@ -253,6 +263,11 @@ mod tests {
         assert_eq!(describe("mcp__billable__computer_key", &json!({"keys":"cmd+s"})), ("Pressed keys".into(), Some("cmd+s".into())));
         assert_eq!(describe("mcp__billable__stop_agents", &json!({})).0, "Stopped agents");
         assert!(!is_feedhq("mcp__billable__start_agents"));
+        assert_eq!(shown_input("mcp__feedhq__setPostPlan", &json!({"times":["08:00"]})), Some(json!({"times":["08:00"]})));
+        assert_eq!(shown_input("mcp__feedhq__setPostPlan", &json!({})), None);
+        assert_eq!(shown_input("mcp__billable__start_agents", &json!({"agents":[]})), None);
+        assert_eq!(shown_input("Bash", &json!({"command":"ls"})), None);
+        assert_eq!(shown_input("mcp__x__y", &json!({"t":"a".repeat(9000)})), None);
     }
 
     #[test]

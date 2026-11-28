@@ -356,6 +356,9 @@ pub struct ToolInfo {
     /// Orchestrator tools: the worker threads this call started or read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<String>,
+    /// An MCP or FeedHQ call's input, so the screen can show it as fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -716,7 +719,7 @@ mod tests {
             text: None,
             agent: Some("claude".into()),
             model: None,
-            tool: Some(ToolInfo { name: "Bash".into(), title: "Ran ls".into(), detail: Some("ls".into()), status: ToolStatus::Running, output: None, feedhq: false, threads: vec![] }),
+            tool: Some(ToolInfo { name: "Bash".into(), title: "Ran ls".into(), detail: Some("ls".into()), status: ToolStatus::Running, output: None, feedhq: false, threads: vec![], input: None }),
             divider: None,
             decision: None,
             attachments: None,

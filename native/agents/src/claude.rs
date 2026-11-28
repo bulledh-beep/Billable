@@ -321,7 +321,10 @@ impl Mapper {
                     let errors = v.get("errors").and_then(Value::as_array).map(|e| e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).filter(|e| !e.is_empty());
                     Some(v.get("result").and_then(Value::as_str).map(str::to_string).filter(|r| !r.is_empty()).or(errors).unwrap_or_else(|| "Claude Code stopped with an error.".into()))
                 };
-                out.push(DriverEvent::TurnDone { status: if ok { TurnStatus::Done } else { TurnStatus::Failed }, error, usage: usage_of(&v) });
+                // Messages sent mid-turn are usually folded into it; any it
+                // couldn't fold run next, before the session goes idle.
+                let more = v.get("queued_turn_count").and_then(Value::as_u64).is_some_and(|n| n > 0);
+                out.push(DriverEvent::TurnDone { status: if ok { TurnStatus::Done } else { TurnStatus::Failed }, error, usage: usage_of(&v), more });
             }
             "control_request" => {
                 let id = v.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -603,7 +606,7 @@ mod tests {
             DriverEvent::TextDelta { key: "msg_2:t0".into(), text: "Do".into() },
             DriverEvent::TextDelta { key: "msg_2:t0".into(), text: "ne.".into() },
             DriverEvent::TextDone { key: "msg_2:t0".into(), text: "Done.".into() },
-            DriverEvent::TurnDone { status: TurnStatus::Done, error: None, usage: Some(Usage { input_tokens: 81876, output_tokens: 96, cost_usd: Some(0.0086) }) },
+            DriverEvent::TurnDone { status: TurnStatus::Done, error: None, usage: Some(Usage { input_tokens: 81876, output_tokens: 96, cost_usd: Some(0.0086) }), more: false },
         ];
         assert_eq!(events, expected);
     }

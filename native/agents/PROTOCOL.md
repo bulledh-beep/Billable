@@ -117,6 +117,7 @@ Engine → screen, an **event** (any time, not tied to a request):
     output: string | null;       // trimmed to 4,000 chars
     feedhq: boolean;             // true when it's a FeedHQ connector tool
     threads?: string[];          // orchestrator tools: the worker threads this call started or read
+    input?: object;              // MCP and FeedHQ calls: the input, to show as fields (at most 8,000 characters)
   };
   divider?: { from: { agent: string; model: string }; to: { agent: string; model: string } };
   decision?: Decision;           // kind "decision"
@@ -157,7 +158,7 @@ Engine → screen, an **event** (any time, not tied to a request):
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `{ client: "billable" \| "web" \| "phone" }` | `{ engine: "mac" \| "cloud", engineVersion, protocol: 1, agents: Agent[], feedhq: { connected: boolean, account: string \| null }, device: string \| null, features?: string[] }` (`features` lists what this engine adds to v1: `"folders"` (cwd + system.pickFolder), `"orchestrator"`, `"bulk-delete"`, `"coordinator"`, `"decisions"`, `"memory"`, `"lookups"`, `"review"`, `"tools"`, `"computer"`, `"attachments"`, `"modes"`; missing = none) |
+| `hello` | `{ client: "billable" \| "web" \| "phone" }` | `{ engine: "mac" \| "cloud", engineVersion, protocol: 1, agents: Agent[], feedhq: { connected: boolean, account: string \| null }, device: string \| null, features?: string[] }` (`features` lists what this engine adds to v1: `"folders"` (cwd + system.pickFolder), `"orchestrator"`, `"bulk-delete"`, `"coordinator"`, `"decisions"`, `"memory"`, `"lookups"`, `"review"`, `"tools"`, `"computer"`, `"attachments"`, `"modes"`, `"steer"`; missing = none) |
 | `threads.list` | `{ includeArchived?: boolean }` | `{ threads: Thread[] }` (newest `updatedAt` first) |
 | `thread.get` | `{ threadId }` | `{ thread: Thread, items: Item[], approvals: Approval[] }` (items oldest first) |
 | `thread.create` | `{ agent, model, effort?: string \| null, cwd?: string \| null, role?: "orchestrator" \| null, projectId?: string \| null, mode?: Mode }` | `{ thread: Thread }` (`mode` left out: `trusted` for a coordinator, `ask` otherwise) |
@@ -165,7 +166,7 @@ Engine → screen, an **event** (any time, not tied to a request):
 | `thread.delete` | `{ threadId }` | `{}` (also deletes its workers) |
 | `threads.delete` | `{ threadIds: string[] }` | `{ deleted: string[] }` (at most 200; unknown ids are skipped; one `thread.deleted` event each) |
 | `thread.retitle` | `{ threadId }` | always `bad_request` "Rename it instead." (titles never use a model; rename with `thread.update`) |
-| `turn.send` | `{ threadId, text, agent?, model?, effort?, attachments?: AttachmentIn[] }` | `{ turnId, userItem: Item }` (`text` may be "" when something is attached) |
+| `turn.send` | `{ threadId, text, agent?, model?, effort?, attachments?: AttachmentIn[] }` | `{ turnId, userItem: Item, steered?: true }` (`text` may be "" when something is attached; `steered`: it went into the running turn, see Steering) |
 | `turn.stop` | `{ threadId, jobs?: boolean }` | `{}` (on a coordinator, `jobs: false` stops only its own turn and lets its jobs and lookups finish; default true) |
 | `approval.answer` | `{ threadId, approvalId, decision: "allow" \| "allow_always" \| "deny" }` | `{}` |
 | `decision.answer` | `{ threadId, itemId, choice: number, text?: string, kept?: number[] }` | `{ item: Item }` (`not_found` once answered; a plan needs at least one kept job) |
@@ -190,7 +191,8 @@ worker it starts, runs there.
 
 `turn.send` with an `agent`/`model` different from the thread's switches the
 thread: the engine adds a `divider` item first, then starts the new agent with
-a **handoff** (below). Sending while `status` is `running` fails with `busy`.
+a **handoff** (below). Sending while `status` is `running` fails with `busy`,
+except on an engine with `features` "steer" (below).
 
 An untitled thread is titled from its first message when it's sent: the
 first 6 words, trimmed (`thread.updated`). No model is asked. Nothing runs
@@ -227,8 +229,8 @@ session a second MCP server, `billable` (same local relay, path
 | Tool | Input | Returns |
 | --- | --- | --- |
 | `start_agents` | `{ agents: [{ title, task, agent?: "claude" \| "codex", model?, effort? }] }` (1 to 6) | `[{ id, title, agent, model, effort }]` at once; the workers run in the background |
-| `wait_for_agents` | `{ ids?: string[], timeoutSeconds?: number }` (default all, 600 s, max 1,800) | `[{ id, title, status, answer }]`; `answer` = the worker's last assistant text, trimmed to 8,000 chars |
-| `message_agent` | `{ id, text }` | `{ ok }` (a follow-up turn in that worker; `busy` while it runs) |
+| `wait_for_agents` | `{ ids?: string[], timeoutSeconds?: number, mode?: "all" \| "each" }` (default all ids, mode all, 600 s, max 1,800) | `[{ id, title, status, answer }]`; `answer` = the worker's last assistant text, trimmed to 8,000 chars. Mode `each` returns as soon as one more worker lands (finished, stopped or waiting on the person) as `{ jobs: [...rows], new: [ids], stillWorking }`. If the person writes to the coordinator mid-wait (see Steering), the wait returns at once in that same shape plus `note`, so the coordinator can answer them and wait again |
+| `message_agent` | `{ id, text }` | `{ ok, delivered? }` (a follow-up turn in that worker; one that's running reads it at its next step, one waiting for a slot gets it with its task) |
 | `list_agents` | `{}` | `[{ id, title, agent, model, effort, status }]` |
 | `stop_agents` | `{ ids?: string[] }` | `{ ok }` |
 
@@ -292,6 +294,28 @@ for its seat:
   memory starts a fresh agent process on the next turn (the session resumes).
 - Worker statuses: queued, running, waiting (an approval or a card is open),
   review, done, stopped, failed, not_started, deleted.
+
+## Steering (Mac engine, `features` "steer")
+
+`turn.send` while the thread's turn is running doesn't wait and doesn't
+stop it. The user item is added at once (same `turnId` as the running turn,
+reply `steered: true`) and the text goes into the running turn:
+
+- Claude Code: written to the session's stdin as another `user` message.
+  Claude Code folds it into the running turn at its next step (usually with
+  the next tool result) and is told to address it as it continues. One it
+  couldn't fold runs right after in the same process: its `result` carries
+  `queued_turn_count > 0`, and the engine keeps the turn open until the last
+  result.
+- Codex: `turn/steer` `{ threadId, expectedTurnId, input }`.
+- When neither can take it (the agent hasn't got its first prompt yet, the
+  uploads are still coming down, or Codex refuses), it waits and starts the
+  next turn the moment this one ends: a `turn.started` with no new user item.
+  Stop drops waiting messages (they stay on screen).
+
+`agent`, `model` and `effort` sent with a steering message are ignored; they
+apply to the next message sent once the chat is idle. A coordinator's
+`message_agent` to a running job steers it the same way.
 
 ## Modes (Mac engine, `features` "modes")
 

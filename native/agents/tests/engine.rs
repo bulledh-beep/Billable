@@ -235,11 +235,31 @@ fn chats_end_to_end_with_fake_agents() {
     assert_eq!(h.items(&tid).into_iter().filter(|i| i["kind"] == "tool" && i["tool"]["output"] == "a.txt").count(), 2);
     h.ok("thread.update", json!({"threadId": tid, "mode": "ask"}));
 
-    // A second message while one is running is refused; Stop ends the turn
+    // A message sent while it works goes into the running turn: shown at
+    // once, read at the agent's next step, nothing stopped
+    let mark = h.events.len();
+    let first = h.ok("turn.send", json!({"threadId": tid, "text": "steer me"}));
+    h.wait_event(mark, |e| e["type"] == "item.delta");
+    let steered = h.ok("turn.send", json!({"threadId": tid, "text": "use blue"}));
+    assert_eq!((steered["steered"].clone(), steered["turnId"].clone()), (json!(true), first["turnId"].clone()));
+    assert_eq!(steered["userItem"]["text"], "use blue");
+    assert_eq!(h.finished(mark, &tid)["status"], "done");
+    assert_eq!(h.events[mark..].iter().filter(|e| e["type"] == "turn.started").count(), 1);
+    let texts: Vec<String> = h.items(&tid).iter().rev().take(3).map(|i| i["text"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(texts, vec!["Noted: use blue", "use blue", "Working on it"]);
+    // One the agent couldn't fold in runs next, before the turn ends
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": tid, "text": "queue me"}));
+    h.wait_event(mark, |e| e["type"] == "item.delta");
+    h.ok("turn.send", json!({"threadId": tid, "text": "then the captions"}));
+    assert_eq!(h.finished(mark, &tid)["status"], "done");
+    assert_eq!(h.events[mark..].iter().filter(|e| e["type"] == "turn.finished").count(), 1);
+    assert_eq!(h.items(&tid).last().unwrap()["text"], "Next: then the captions");
+
+    // Stop ends the turn
     let mark = h.events.len();
     h.ok("turn.send", json!({"threadId": tid, "text": "wait forever"}));
     h.wait_event(mark, |e| e["type"] == "item.delta");
-    assert_eq!(h.call("turn.send", json!({"threadId": tid, "text": "again"}))["error"]["code"], "busy");
     h.ok("turn.stop", json!({"threadId": tid}));
     assert_eq!(h.finished(mark, &tid)["status"], "stopped");
     assert_eq!(h.ok("thread.get", json!({"threadId": tid}))["thread"]["status"], "idle");
@@ -357,7 +377,7 @@ fn folders_and_bulk_delete() {
         return;
     };
     let hello = h.ok("hello", json!({}));
-    assert_eq!(hello["features"], json!(["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes"]));
+    assert_eq!(hello["features"], json!(["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer"]));
 
     // Tools: the list comes from the agents' own config; computer use says what macOS allows.
     let tools = h.ok("tools.list", json!({}));
@@ -528,6 +548,30 @@ fn orchestrator_runs_workers() {
     // A job can't use the coordinator's tools
     let other = url.rsplit_once('/').unwrap().0.to_string() + "/" + &ids[0];
     assert_eq!(mcp_call(&other, &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_agents","arguments":{}}}))["result"]["isError"], true);
+
+    // The person writes while the lead waits on a job: the wait lets go
+    // with a note, and the lead answers in the same turn
+    let lead3 = id_of(&h.ok("thread.create", json!({"agent": "claude", "model": "opus", "role": "orchestrator"})));
+    let said = |h: &mut Harness, start: &str| h.items(&lead3).iter().filter_map(|i| i["text"].as_str().map(str::to_string)).rfind(|t| t.starts_with(start)).unwrap_or_default();
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": lead3, "text": "listen while waiting"}));
+    while !h.events[mark..].iter().any(|e| e["type"] == "turn.started" && e["threadId"] != json!(lead3)) {
+        let at = h.events.len();
+        h.wait_event(at, |_| true);
+    }
+    // Let the lead park in its wait before writing
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let steered = h.ok("turn.send", json!({"threadId": lead3, "text": "how is it going?"}));
+    assert_eq!(steered["steered"], true);
+    assert_eq!(h.finished(mark, &lead3)["status"], "done");
+    assert_eq!(said(&mut h, "Heard"), "Heard how is it going?; 1 still working; told: The person just wrote to");
+
+    // Mode "each": back as soon as the first job lands
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": lead3, "text": "report each"}));
+    assert_eq!(h.finished(mark, &lead3)["status"], "done");
+    assert_eq!(said(&mut h, "Landed"), "Landed Quick, 1 still working");
+    h.ok("thread.delete", json!({"threadId": lead3}));
 
     // Stop on the lead stops its helpers and answers its wait
     let lead2 = id_of(&h.ok("thread.create", json!({"agent": "claude", "model": "opus", "role": "orchestrator"})));
