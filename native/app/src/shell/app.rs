@@ -89,7 +89,7 @@ pub fn navigate(route: Route, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Whether Content HQ is the side showing in the window.
+/// Whether FeedHQ is the side showing in the window.
 pub fn showing_content(cx: &App) -> bool {
     cx.try_global::<Nav>().and_then(|n| n.0.upgrade()).is_some_and(|app| *app.read(cx).route() == Route::Content)
 }
@@ -143,11 +143,11 @@ pub struct BillableApp {
     timer: Entity<super::timer_control::TimerControl>,
     profiles: Entity<super::profile_switcher::ProfileSwitcher>,
     route: Route,
-    /// Billable's page, kept while Content HQ is up so Billable glides away
+    /// Billable's page, kept while FeedHQ is up so Billable glides away
     /// and back as itself.
     page: Box<dyn PageHandle>,
     /// The route `page` shows (`Route::Content` until Billable has one, when
-    /// the app opened on Content HQ).
+    /// the app opened on FeedHQ).
     page_route: Route,
     /// The move between the apps, while it runs.
     glide: Option<Glide>,
@@ -167,7 +167,7 @@ impl BillableApp {
         // Looping motion pauses in the background and resumes on focus.
         cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
         // Dev and test hook: open on a given screen, e.g. BILLABLE_START_ROUTE=/billing
-        // Otherwise reopen Content HQ if that's where you left off (App.tsx).
+        // Otherwise reopen FeedHQ if that's where you left off (App.tsx).
         let route = std::env::var("BILLABLE_START_ROUTE").map(|p| Route::parse(&p)).unwrap_or_else(|_| {
             if store::store(cx).prefs.suite_app.as_deref() == Some("content") { Route::Content } else { Route::Dashboard }
         });
@@ -210,7 +210,7 @@ impl BillableApp {
         if let Some(old) = self.glide.take() {
             old.finish();
         }
-        // Content HQ's page is there from the start of the move, to fade in.
+        // FeedHQ's page is there from the start of the move, to fade in.
         if to == SuiteApp::Content {
             let content = self.content_view(cx);
             content.update(cx, |c, cx| c.ensure_view(window, cx));
@@ -229,7 +229,7 @@ impl BillableApp {
         }
     }
 
-    /// Over to Content HQ; Billable's page stays as it is underneath.
+    /// Over to FeedHQ; Billable's page stays as it is underneath.
     fn open_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let previous = std::mem::replace(&mut self.route, Route::Content);
         self.history.push(previous);
@@ -241,7 +241,7 @@ impl BillableApp {
         cx.notify();
     }
 
-    /// Back to Billable from Content HQ: where you were (`None`), or another
+    /// Back to Billable from FeedHQ: where you were (`None`), or another
     /// screen.
     fn leave_content(&mut self, to: Option<Route>, window: &mut Window, cx: &mut Context<Self>) {
         let back = to.unwrap_or_else(|| if self.page_route == Route::Content { Route::Dashboard } else { self.page_route.clone() });
@@ -279,7 +279,7 @@ impl BillableApp {
             self.open_content(window, cx);
             return;
         }
-        // Going back to Billable from Content HQ returns to where you were.
+        // Going back to Billable from FeedHQ returns to where you were.
         if self.route == Route::Content {
             let to = if route == Route::Dashboard { None } else { Some(route) };
             self.leave_content(to, window, cx);

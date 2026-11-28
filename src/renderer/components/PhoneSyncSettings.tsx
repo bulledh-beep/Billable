@@ -37,7 +37,7 @@ const DOT: Record<PhoneStatus['state'], string> = {
   off: 'bg-gray',
 }
 
-/** Settings → Billable on your phone: the Content HQ connection, open at login, and recent phone changes. */
+/** Settings → Billable on your phone: the FeedHQ connection, open at login, and recent phone changes. */
 export default function PhoneSyncSettings() {
   const navigate = useNavigate()
   const [status, setStatus] = useState<PhoneStatus | null>(null)
@@ -63,8 +63,8 @@ export default function PhoneSyncSettings() {
   const disconnect = async () => {
     const s = await window.api.phone.disconnect()
     setStatus(s)
-    if (s.remoteDisconnected) toast.success('Disconnected. Content HQ deleted its copy of your Billable data.')
-    else toast('Disconnected on this Mac, but Content HQ couldn’t be reached. Disconnect in Content HQ’s settings too, so it deletes its copy.', { duration: 7000 })
+    if (s.remoteDisconnected) toast.success('Disconnected. FeedHQ deleted its copy of your Billable data.')
+    else toast('Disconnected on this Mac, but FeedHQ couldn’t be reached. Disconnect in FeedHQ’s settings too, so it deletes its copy.', { duration: 7000 })
   }
 
   const toggleLogin = async (enabled: boolean) => {
@@ -81,12 +81,12 @@ export default function PhoneSyncSettings() {
   })()
 
   return (
-    <Section title="Billable on your phone" description="Use Billable from Content HQ on your iPhone. Your Mac keeps the real records.">
+    <Section title="Billable on your phone" description="Use Billable from FeedHQ on your iPhone. Your Mac keeps the real records.">
       <Row
         label="Connection"
         help={status.connected
           ? 'Changes on your phone reach this Mac within about 20 seconds while Billable is open, or as soon as your Mac wakes up.'
-          : 'In Content HQ, open Settings → Billable and click Connect this Mac.'}
+          : 'In FeedHQ, open Settings → Billable and click Connect this Mac.'}
       >
         {status.connected ? (
           <div className="space-y-3">
@@ -108,7 +108,7 @@ export default function PhoneSyncSettings() {
               <span className={`mt-[7px] w-2 h-2 rounded-full shrink-0 ${DOT[status.state]}`} aria-hidden="true" />
               <span data-testid="phone-status">{status.state === 'revoked' && status.message ? status.message : 'Not connected'}</span>
             </div>
-            <button className="btn-secondary" onClick={() => navigate('/content')}>Open Content HQ</button>
+            <button className="btn-secondary" onClick={() => navigate('/content')}>Open FeedHQ</button>
           </div>
         )}
       </Row>
@@ -159,7 +159,7 @@ export default function PhoneSyncSettings() {
         onClose={() => setConfirmOff(false)}
         onConfirm={disconnect}
         title="Disconnect your phone?"
-        message="Content HQ will stop getting updates from Billable and delete its copy. Your records on this Mac aren’t touched."
+        message="FeedHQ will stop getting updates from Billable and delete its copy. Your records on this Mac aren’t touched."
         confirmText="Disconnect"
       />
     </Section>

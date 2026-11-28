@@ -1,4 +1,4 @@
-//! PhoneConnectModal.tsx: Content HQ (inside Billable's window) asked to
+//! PhoneConnectModal.tsx: FeedHQ (inside Billable's window) asked to
 //! connect for phone sync. Nothing is stored until you say yes here.
 //!
 //! Mount one for the whole window (it renders nothing until a request
@@ -66,14 +66,14 @@ impl PhoneConnectModal {
         if accept {
             if status.connected {
                 toast_for(
-                    "Connected. Billable will show up in Content HQ on your phone in a moment.",
+                    "Connected. Billable will show up in FeedHQ on your phone in a moment.",
                     ToastIcon::MascotHop(Mood::Happy),
                     4000,
                     cx,
                 );
             } else {
                 toast_error(
-                    status.message.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| "Billable couldn\u{2019}t connect. Try again from Content HQ.".into()),
+                    status.message.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| "Billable couldn\u{2019}t connect. Try again from FeedHQ.".into()),
                     cx,
                 );
             }
@@ -103,7 +103,7 @@ impl Render for PhoneConnectModal {
         let first = match &request.account {
             Some(account) => rich(
                 &[
-                    (&format!("Connect Billable{profile} to the Content HQ account "), 500, t.fg2),
+                    (&format!("Connect Billable{profile} to the FeedHQ account "), 500, t.fg2),
                     (account, 600, t.fg),
                     ("? Only continue if that\u{2019}s your account.", 500, t.fg2),
                 ],
@@ -112,7 +112,7 @@ impl Render for PhoneConnectModal {
             ),
             None => rich(
                 &[
-                    ("Content HQ at ", 500, t.fg2),
+                    ("FeedHQ at ", 500, t.fg2),
                     (&request.host, 600, t.fg),
                     (&format!(" wants to connect to Billable{profile}."), 500, t.fg2),
                 ],
@@ -122,7 +122,7 @@ impl Render for PhoneConnectModal {
         };
         let second = format!(
             "Billable will send a summary of your jobs, hours, invoices and expenses to{}. From your phone you can then track time, log hours, add expenses and record payments.",
-            if request.account.is_some() { " that account" } else { " the Content HQ account signed in here" }
+            if request.account.is_some() { " that account" } else { " the FeedHQ account signed in here" }
         );
         let body = div()
             .flex()

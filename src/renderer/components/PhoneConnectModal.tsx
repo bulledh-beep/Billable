@@ -6,13 +6,13 @@ import { Mascot } from './Illustrations'
 interface ConnectRequest {
   requestId: string
   host: string
-  /** The Content HQ account the key belongs to, when Content HQ says. */
+  /** The FeedHQ account the key belongs to, when FeedHQ says. */
   account: string | null
   profileName: string | null
 }
 
 /**
- * Content HQ (inside Billable's window) asked to connect for phone sync.
+ * FeedHQ (inside Billable's window) asked to connect for phone sync.
  * Nothing is stored until you say yes here.
  */
 export default function PhoneConnectModal() {
@@ -31,12 +31,12 @@ export default function PhoneConnectModal() {
     const status = await window.api.phone.confirmConnect(r.requestId, accept)
     if (!accept) return
     if (status?.connected) {
-      toast('Connected. Billable will show up in Content HQ on your phone in a moment.', {
+      toast('Connected. Billable will show up in FeedHQ on your phone in a moment.', {
         icon: <Mascot size={26} mood="happy" motion="hop" />,
         duration: 4000,
       })
     } else {
-      toast.error(status?.message || 'Billable couldn’t connect. Try again from Content HQ.')
+      toast.error(status?.message || 'Billable couldn’t connect. Try again from FeedHQ.')
     }
   }
 
@@ -57,18 +57,18 @@ export default function PhoneConnectModal() {
         {request?.account ? (
           <p>
             Connect Billable{request.profileName ? <> ({request.profileName} profile)</> : null} to the
-            Content HQ account <span className="font-semibold text-fg break-all">{request.account}</span>?
+            FeedHQ account <span className="font-semibold text-fg break-all">{request.account}</span>?
             Only continue if that’s your account.
           </p>
         ) : (
           <p>
-            Content HQ at <span className="font-semibold text-fg">{request?.host}</span> wants to connect
+            FeedHQ at <span className="font-semibold text-fg">{request?.host}</span> wants to connect
             to Billable{request?.profileName ? <> ({request.profileName} profile)</> : null}.
           </p>
         )}
         <p>
           Billable will send a summary of your jobs, hours, invoices and expenses to
-          {request?.account ? ' that account' : ' the Content HQ account signed in here'}. From your phone you can then track time, log hours, add expenses
+          {request?.account ? ' that account' : ' the FeedHQ account signed in here'}. From your phone you can then track time, log hours, add expenses
           and record payments.
         </p>
         <p className="text-fg-3 text-xs">

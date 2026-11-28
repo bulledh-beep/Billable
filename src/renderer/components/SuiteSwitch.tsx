@@ -3,7 +3,7 @@ import { ProductMark } from './ProductMarks'
 export type SuiteApp = 'billable' | 'content'
 
 /**
- * The switch between the two apps in the suite, the same as Content HQ's own:
+ * The switch between the two apps in the suite, the same as FeedHQ's own:
  * the two apps' icons in a slim track, the app showing raised on a thumb with
  * its name, the other its icon alone, quieter until the pointer comes to it.
  * It sits in the same spot, beside the window buttons, whichever app is
@@ -13,7 +13,7 @@ export type SuiteApp = 'billable' | 'content'
 export default function SuiteSwitch({ value, onChange }: { value: SuiteApp; onChange: (app: SuiteApp, from: DOMRect | null) => void }) {
   const options: { value: SuiteApp; label: string }[] = [
     { value: 'billable', label: 'Billable' },
-    { value: 'content', label: 'Content HQ' },
+    { value: 'content', label: 'FeedHQ' },
   ]
   return (
     <div

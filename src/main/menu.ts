@@ -125,7 +125,7 @@ export function createMenu(mainWindow: BrowserWindow, timerManager: TimerManager
           click: () => mainWindow.webContents.send('navigate', '/reports'),
         },
         {
-          label: 'Content HQ',
+          label: 'FeedHQ',
           accelerator: 'Cmd+7',
           click: () => mainWindow.webContents.send('navigate', '/content'),
         },

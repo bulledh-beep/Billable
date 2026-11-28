@@ -146,7 +146,7 @@ pub fn refresh(cx: &mut App) {
             MenuItem::action("Billing", GoBilling),
             MenuItem::action("Reports", GoReports),
             MenuItem::separator(),
-            MenuItem::action("Content HQ", GoContent),
+            MenuItem::action("FeedHQ", GoContent),
             MenuItem::separator(),
             MenuItem::action("Toggle Full Screen", ToggleFullScreen),
         ]),

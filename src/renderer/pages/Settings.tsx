@@ -188,7 +188,7 @@ export default function SettingsPage() {
         </Row>
       </Section>
 
-      <Section title="Content HQ" description="Your content workspace, opened inside Billable from the sidebar.">
+      <Section title="FeedHQ" description="Your content workspace, opened inside Billable from the sidebar.">
         <Row label="Address" help="Leave blank for the live workspace. Changes apply the next time Billable opens.">
           <input
             className="input max-w-[360px]"
@@ -197,12 +197,12 @@ export default function SettingsPage() {
             onChange={e => update({ content_hq_url: e.target.value } as any)}
           />
         </Row>
-        <Row label="Sign-in" help="Content HQ keeps you signed in inside Billable. Sign out here to switch accounts.">
+        <Row label="Sign-in" help="FeedHQ keeps you signed in inside Billable. Sign out here to switch accounts.">
           <button
-            onClick={async () => { await window.api.contentHq.signOut(); toast.success('Signed out of Content HQ. It will ask you to sign in next time.') }}
+            onClick={async () => { await window.api.contentHq.signOut(); toast.success('Signed out of FeedHQ. It will ask you to sign in next time.') }}
             className="btn-secondary"
           >
-            Sign out of Content HQ
+            Sign out of FeedHQ
           </button>
         </Row>
       </Section>

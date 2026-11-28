@@ -2,14 +2,14 @@ import { app, shell, session, webContents, BrowserWindow, type WebContents } fro
 import { getSettings } from './database'
 import { requestConnect } from './phone-sync'
 
-// Content HQ runs inside Billable in a <webview>. It is a separate website, so
+// FeedHQ runs inside Billable in a <webview>. It is a separate website, so
 // it gets no preload, no Node, a sandbox, and its own saved sign-in, and it
-// may only move between Content HQ and its Supabase backend.
+// may only move between FeedHQ and its Supabase backend.
 //
 // Google refuses to sign anyone in inside an app's embedded browser ("This
 // browser or app may not be secure"), so its sign-in pages open in the Mac's
-// own browser instead, and Content HQ hands the finished sign-in back as a
-// billable://signin link, which this window completes (see Content HQ's
+// own browser instead, and FeedHQ hands the finished sign-in back as a
+// billable://signin link, which this window completes (see FeedHQ's
 // src/lib/billable/desktop-sign-in.ts).
 
 export const CONTENT_HQ_DEFAULT_URL = 'https://content-hq-live.vercel.app'
@@ -34,7 +34,7 @@ function isGoogleSignInHost(host: string): boolean {
   return /^(accounts|consent)\.google\.(com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/.test(host)
 }
 
-/** Content HQ itself and its Supabase backend. */
+/** FeedHQ itself and its Supabase backend. */
 export function isAllowedContentUrl(raw: string): boolean {
   let url: URL
   try { url = new URL(raw) } catch { return false }
@@ -55,7 +55,7 @@ function isGoogleSignIn(raw: string): boolean {
   }
 }
 
-/** The one Content HQ view in Billable's window. */
+/** The one FeedHQ view in Billable's window. */
 function contentHqContents(): WebContents | null {
   return webContents.getAllWebContents().find(c => c.getType() === 'webview' && !c.isDestroyed()) ?? null
 }
@@ -64,7 +64,7 @@ function contentHqContents(): WebContents | null {
  * billable://signin?code=…&next=… from the Mac's browser: Google is done, so
  * finish signing in inside the window, where the sign-in began and its
  * verifier is kept. The code is checked for shape and the destination kept
- * to a path on Content HQ; the code alone signs nothing in.
+ * to a path on FeedHQ; the code alone signs nothing in.
  */
 function finishSignIn(url: URL) {
   const home = contentHqOrigin()
@@ -80,13 +80,13 @@ function finishSignIn(url: URL) {
     view.loadURL(callback.toString())
     return true
   }
-  // Content HQ's view exists once it has been opened; it was, for the sign-in
+  // FeedHQ's view exists once it has been opened; it was, for the sign-in
   // to start, unless Billable restarted in between.
   if (!load()) setTimeout(load, 1500)
 }
 
 /**
- * A cookie Content HQ can read to know it's open inside Billable, so it can
+ * A cookie FeedHQ can read to know it's open inside Billable, so it can
  * show its switch back to Billable.
  */
 async function markEmbedded() {
@@ -103,7 +103,7 @@ async function markEmbedded() {
       expirationDate: oneYear,
     })
   } catch {
-    // Not fatal: Content HQ just won't show its switch
+    // Not fatal: FeedHQ just won't show its switch
   }
 }
 
@@ -112,10 +112,10 @@ function openOutside(url: string) {
 }
 
 /**
- * billable:// links, from Content HQ inside the window or from a browser.
+ * billable:// links, from FeedHQ inside the window or from a browser.
  *   billable://switch?to=billable   show Billable
- *   billable://switch?to=content    show Content HQ
- *   billable://connect?token=…      connect phone sync (only from Content HQ
+ *   billable://switch?to=content    show FeedHQ
+ *   billable://connect?token=…      connect phone sync (only from FeedHQ
  *                                   inside Billable's window; see below)
  *   billable://signin?code=…&next=… finish a Google sign-in begun in the
  *                                   window (from the Mac's browser)
@@ -145,7 +145,7 @@ export function handleBillableLink(raw: string) {
 const isBillableLink = (url: string) => /^billable:/i.test(url)
 
 /**
- * A connect link is honoured only when it comes from Content HQ's own page in
+ * A connect link is honoured only when it comes from FeedHQ's own page in
  * Billable's window. From anywhere else (a browser, another site) it could
  * hand Billable someone else's token and send your data to their account.
  */
@@ -161,7 +161,7 @@ function handleLinkFromView(contents: WebContents, raw: string) {
   requestConnect(token, page.origin)
 }
 
-/** Apply the rules to the main window and to every Content HQ web view. */
+/** Apply the rules to the main window and to every FeedHQ web view. */
 export function secureContentHq(mainWindow: BrowserWindow) {
   markEmbedded()
   mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {

@@ -1,5 +1,5 @@
-//! phone-sync.ts: phone sync with Content HQ. The Mac stays the source of truth:
-//!   - it sends Content HQ a snapshot of Billable whenever something changes,
+//! phone-sync.ts: phone sync with FeedHQ. The Mac stays the source of truth:
+//!   - it sends FeedHQ a snapshot of Billable whenever something changes,
 //!   - it picks up changes made on the phone (the "actions"), applies them,
 //!     and acknowledges each one in the same request as a snapshot that
 //!     already includes its effect.
@@ -8,7 +8,7 @@
 //! the Mac wakes or unlocks, and soon after anything changes on the Mac.
 //!
 //! The connection belongs to the profile that was open when it was made and
-//! only ever talks to the Content HQ address that issued it. Its token lives
+//! only ever talks to the FeedHQ address that issued it. Its token lives
 //! in the profile folder's private sign-ins file (platform/secrets.rs; the
 //! Keychain before 2.3.1) and is never logged or shown. `<profile>/phone-sync.json` keeps the rest
 //! (`version`, `origin`, `profileId`, `connectedAt`), as the Electron app did.
@@ -43,7 +43,7 @@ use crate::{
 
 const CONFIG_FILE: &str = "phone-sync.json";
 const KEYCHAIN_SERVICE: &str = "Billable";
-const MIN_GAP_MS: i64 = 5_200; // Content HQ allows one request every 5 seconds
+const MIN_GAP_MS: i64 = 5_200; // FeedHQ allows one request every 5 seconds
 const DEFAULT_INTERVAL_S: i64 = 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -86,12 +86,12 @@ impl Default for Status {
     }
 }
 
-/// Content HQ asked to connect (`phone:connect-request`).
+/// FeedHQ asked to connect (`phone:connect-request`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConnectRequest {
     pub request_id: String,
     pub host: String,
-    /// The Content HQ account the key belongs to, when Content HQ says.
+    /// The FeedHQ account the key belongs to, when FeedHQ says.
     pub account: Option<String>,
     pub profile_name: Option<String>,
 }
@@ -306,7 +306,7 @@ fn host_of(origin: &str) -> Option<String> {
     parse_origin(origin).map(|(_, host, _)| host)
 }
 
-/// Content HQ's origin as Settings configures it (contenthq.ts
+/// FeedHQ's origin as Settings configures it (contenthq.ts
 /// `contentHqOrigin`), e.g. `https://content-hq-live.vercel.app`.
 pub fn content_hq_origin(cx: &App) -> Option<String> {
     let configured = store::db(cx).get_settings().ok().map(|s| s.text("content_hq_url").trim().to_string()).unwrap_or_default();
@@ -383,7 +383,7 @@ fn backoff_ms(s: &State) -> i64 {
     (300_000f64).min(20_000.0 * 2f64.powi(exp)) as i64
 }
 
-// ---------- Talking to Content HQ ----------
+// ---------- Talking to FeedHQ ----------
 
 struct Reply {
     status: u16,
@@ -541,7 +541,7 @@ fn tick(cx: &mut App) {
     }
     load_for_active_profile(cx);
     let Some(c) = with(|s| s.conn.clone()) else { return };
-    // Content HQ asked us to wait (429 Retry-After)
+    // FeedHQ asked us to wait (429 Retry-After)
     let not_before = with(|s| s.not_before);
     if now_ms() < not_before {
         schedule(not_before - now_ms());
@@ -619,7 +619,7 @@ fn finish(cx: &mut App, c: &Conn, gen: u64, result: anyhow::Result<(Prepared, St
                 s.message = Some(if offline {
                     "Your Mac is offline. Billable will sync when it\u{2019}s back.".into()
                 } else {
-                    "Couldn\u{2019}t reach Content HQ. Billable will keep trying.".into()
+                    "Couldn\u{2019}t reach FeedHQ. Billable will keep trying.".into()
                 });
             });
             Some(next)
@@ -640,21 +640,21 @@ fn handle_reply(cx: &mut App, c: &Conn, prepared: Prepared, reply: Reply) -> any
                 s.state = SyncState::Revoked;
                 s.host = None;
                 s.connected_at = None;
-                s.message = Some("This Mac was disconnected in Content HQ. Connect it again from Content HQ\u{2019}s settings.".into());
+                s.message = Some("This Mac was disconnected in FeedHQ. Connect it again from FeedHQ\u{2019}s settings.".into());
             });
             return Ok(None);
         }
         409 => {
             set_status(cx, |s| {
                 s.state = SyncState::Mismatch;
-                s.message = Some("Content HQ is linked to a different Billable profile. Disconnect and connect again from this profile.".into());
+                s.message = Some("FeedHQ is linked to a different Billable profile. Disconnect and connect again from this profile.".into());
             });
             return Ok(Some(10 * 60_000));
         }
         404 => {
             set_status(cx, |s| {
                 s.state = SyncState::Unavailable;
-                s.message = Some("Content HQ doesn\u{2019}t have phone sync turned on yet.".into());
+                s.message = Some("FeedHQ doesn\u{2019}t have phone sync turned on yet.".into());
             });
             return Ok(Some(5 * 60_000));
         }
@@ -674,7 +674,7 @@ fn handle_reply(cx: &mut App, c: &Conn, prepared: Prepared, reply: Reply) -> any
             });
             set_status(cx, |s| {
                 s.state = SyncState::Error;
-                s.message = Some(format!("Content HQ didn\u{2019}t accept the sync (error {status}). Billable will keep trying."));
+                s.message = Some(format!("FeedHQ didn\u{2019}t accept the sync (error {status}). Billable will keep trying."));
             });
             return Ok(Some(next.max(60_000)));
         }
@@ -689,7 +689,7 @@ fn handle_reply(cx: &mut App, c: &Conn, prepared: Prepared, reply: Reply) -> any
         });
         set_status(cx, |s| {
             s.state = SyncState::Error;
-            s.message = Some("Content HQ sent back something Billable couldn\u{2019}t read.".into());
+            s.message = Some("FeedHQ sent back something Billable couldn\u{2019}t read.".into());
         });
         return Ok(Some(next.max(60_000)));
     };
@@ -774,7 +774,7 @@ fn random_uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-/// Which Content HQ account a token belongs to, asked of Content HQ itself,
+/// Which FeedHQ account a token belongs to, asked of FeedHQ itself,
 /// so the confirmation can name it. Versions without the route answer 404,
 /// and the confirmation goes without the email. `(email, refused)`.
 fn account_for_token(token: &str, origin: &str) -> (Option<String>, bool) {
@@ -798,7 +798,7 @@ fn account_for_token(token: &str, origin: &str) -> (Option<String>, bool) {
     (email, false)
 }
 
-/// A `billable://connect?token=…` link from Content HQ's own page in
+/// A `billable://connect?token=…` link from FeedHQ's own page in
 /// Billable's window. Only call this for links from that view, whose page is
 /// on [`content_hq_origin`]: from anywhere else a link could hand Billable
 /// someone else's token and send your data to their account. Nothing is
@@ -831,7 +831,7 @@ fn request_connect(token: String, origin: String, cx: &mut App) {
         let (account, refused) = lookup.await;
         cx.update(|cx| {
             if refused {
-                toast_error("Content HQ didn\u{2019}t recognise that connection. Click Connect this Mac again.", cx);
+                toast_error("FeedHQ didn\u{2019}t recognise that connection. Click Connect this Mac again.", cx);
                 return;
             }
             let (_, _, profile_name) = active_profile(cx);
@@ -843,7 +843,7 @@ fn request_connect(token: String, origin: String, cx: &mut App) {
                 s.pending.insert(request_id, Pending { token, origin, expires: now + 5 * 60_000 });
                 s.request = Some(request.clone());
             });
-            // The dialog is drawn by Billable, and Content HQ's page is a native
+            // The dialog is drawn by Billable, and FeedHQ's page is a native
             // view on top of it: switch to Billable's side so it can be seen.
             if crate::shell::showing_content(cx) {
                 crate::platform::with_main_window(cx, |w, cx| crate::shell::navigate_path("/", w, cx));
@@ -880,8 +880,8 @@ pub fn confirm_connect(request_id: &str, accept: bool, cx: &mut App) -> Status {
     status()
 }
 
-/// Disconnect this profile, and tell Content HQ so it deletes its copy.
-/// Resolves to the new status and whether Content HQ heard.
+/// Disconnect this profile, and tell FeedHQ so it deletes its copy.
+/// Resolves to the new status and whether FeedHQ heard.
 pub fn disconnect(cx: &mut App) -> Task<(Status, bool)> {
     ensure_started(cx);
     load_for_active_profile(cx);
@@ -1017,7 +1017,7 @@ pub fn start(cx: &mut App) {
         loop {
             cx.background_executor().timer(Duration::from_millis(LOOP_MS)).await;
             cx.update(|cx| {
-                // billable://connect from Content HQ's view (platform/mod.rs)
+                // billable://connect from FeedHQ's view (platform/mod.rs)
                 if let Some(token) = crate::platform::take_phone_connect() {
                     accept_connect_token(&token, cx);
                 }

@@ -1,12 +1,12 @@
-//! Content HQ inside Billable's window (ContentHQView.tsx, SuiteBar.tsx and
+//! FeedHQ inside Billable's window (ContentHQView.tsx, SuiteBar.tsx and
 //! src/main/contenthq.ts). It's a separate website, so it runs in the Mac's
-//! WebKit with its own cookie store, may only move between Content HQ and
+//! WebKit with its own cookie store, may only move between FeedHQ and
 //! its Supabase backend, and sends Google sign-in to the Mac's browser (Google
-//! refuses embedded browsers); Content HQ hands the finished sign-in back as
+//! refuses embedded browsers); FeedHQ hands the finished sign-in back as
 //! a `billable://signin` link.
 //!
 //! The page also talks to the agents engine (FeedHQ's Agents screen) over
-//! `window.ipc.postMessage`; only messages from Content HQ's own origin are
+//! `window.ipc.postMessage`; only messages from FeedHQ's own origin are
 //! passed on (services/agents.rs).
 
 use std::cell::RefCell;
@@ -28,10 +28,10 @@ use crate::{
 };
 
 pub const DEFAULT_URL: &str = "https://content-hq-live.vercel.app";
-/// Content HQ's own cookie store (Electron's `persist:contenthq` partition).
+/// FeedHQ's own cookie store (Electron's `persist:contenthq` partition).
 const DATA_STORE: [u8; 16] = *b"billable-chq-v1\0";
 /// Google says "this browser may not be secure" to embedded views; a plain
-/// Safari identity avoids that for everything else Content HQ loads.
+/// Safari identity avoids that for everything else FeedHQ loads.
 const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
 /// The address from Settings, or the live workspace (contentHqUrl).
@@ -51,7 +51,7 @@ fn hostname(host: &str) -> &str {
     host.split(':').next().unwrap_or(host)
 }
 
-/// Content HQ itself and its Supabase backend (isAllowedContentUrl).
+/// FeedHQ itself and its Supabase backend (isAllowedContentUrl).
 fn allowed(url: &str, home: &str) -> bool {
     let local = url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1");
     if !url.starts_with("https://") && !local {
@@ -173,7 +173,7 @@ impl ContentHq {
         let nav_home = home.clone();
         let ipc_origin = billable_agents::util::origin_of(&home);
         let origin = home.trim_end_matches('/').to_string();
-        // Tell Content HQ it's inside Billable (the billable_shell cookie),
+        // Tell FeedHQ it's inside Billable (the billable_shell cookie),
         // so it shows its switch back to Billable.
         let cookie = format!(
             "try{{if(location.origin==={origin:?}){{document.cookie='billable_shell=1; path=/; max-age=31536000; samesite=lax{}'}}}}catch(e){{}}",
@@ -190,7 +190,7 @@ impl ContentHq {
                 PageLoadEvent::Finished => LOADED.with(|l| l.set(true)),
             })
             .with_ipc_handler(move |request| {
-                // The frame that sent it must be Content HQ itself: never its
+                // The frame that sent it must be FeedHQ itself: never its
                 // Supabase pages, an iframe from elsewhere, or about:blank.
                 let from = billable_agents::util::origin_of(&request.uri().to_string());
                 if from.is_some() && from == ipc_origin {
@@ -227,7 +227,7 @@ impl ContentHq {
     }
 }
 
-/// The app switch with Content HQ showing (SuiteSwitch value="content").
+/// The app switch with FeedHQ showing (SuiteSwitch value="content").
 fn suite_switch(cx: &mut App) -> impl IntoElement {
     let t = theme(cx);
     let content_mark = cx.global_mut::<Gallery>().get(Art::ContentMark, 18.0);
@@ -269,7 +269,7 @@ fn suite_switch(cx: &mut App) -> impl IntoElement {
                 .bg(if t.dark { t.panel2 } else { t.panel })
                 .shadow(thumb)
                 .child(img(content_mark).size(px(18.)).flex_none())
-                .child(text("Content HQ", 12.0, 600, t.fg).line_height(px(16.))),
+                .child(text("FeedHQ", 12.0, 600, t.fg).line_height(px(16.))),
         )
 }
 
@@ -321,11 +321,11 @@ impl Render for ContentHq {
             None => body
                 .bg(t.bg)
                 .child(Mascot::new("chq-wave", Mood::Wave, 92.0).motion(Motion::Bob))
-                .child(text("Opening Content HQ…", 16.0, 600, t.fg).mt(r(3.))),
+                .child(text("Opening FeedHQ…", 16.0, 600, t.fg).mt(r(3.))),
             Some(err) => body
                 .bg(t.bg)
                 .child(Mascot::new("chq-worried", Mood::Worried, 92.0))
-                .child(text("Couldn't reach Content HQ", 17.0, 700, t.fg).mt(r(3.)))
+                .child(text("Couldn't reach FeedHQ", 17.0, 700, t.fg).mt(r(3.)))
                 .child(text(format!("{err} Check your internet connection or the address in Settings."), 13.0, 500, t.fg3).max_w(px(360.)).mt(r(1.)))
                 .child(
                     div()
@@ -340,7 +340,7 @@ impl Render for ContentHq {
 }
 
 /// Handle `billable://` links the page tried to open: connect (phone sync,
-/// only from Content HQ's own origin), oauth (FeedHQ's sign-in for the
+/// only from FeedHQ's own origin), oauth (FeedHQ's sign-in for the
 /// agents), switch, signin.
 pub fn handle_view_links(cx: &mut App) {
     for url in take_view_links() {
