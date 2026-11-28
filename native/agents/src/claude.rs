@@ -331,6 +331,11 @@ impl Mapper {
                 let more = v.get("queued_turn_count").and_then(Value::as_u64).is_some_and(|n| n > 0);
                 out.push(DriverEvent::TurnDone { status: if ok { TurnStatus::Done } else { TurnStatus::Failed }, error, usage: usage_of(&v), more });
             }
+            "rate_limit_event" => {
+                if let Some(limit) = crate::limits::from_claude(&v, &crate::util::now_iso()) {
+                    out.push(DriverEvent::Limit(limit));
+                }
+            }
             "control_request" => {
                 let id = v.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();
                 let req = v.get("request").cloned().unwrap_or(Value::Null);
@@ -592,7 +597,11 @@ mod tests {
     #[test]
     fn maps_a_recorded_turn() {
         let mut m = Mapper::new();
-        let events = lines(&mut m, TRANSCRIPT);
+        let mut events = lines(&mut m, TRANSCRIPT);
+        // The plan meter's word (its time is the moment it arrived).
+        let at = events.iter().position(|e| matches!(e, DriverEvent::Limit(_))).expect("a limit");
+        let DriverEvent::Limit(limit) = events.remove(at) else { unreachable!() };
+        assert_eq!((limit.agent.as_str(), limit.status.as_str()), ("claude", "ok"));
         let expected = vec![
             DriverEvent::Session("s-1".into()),
             DriverEvent::McpStatus(vec![("resolve".into(), "connected".into()), ("linear".into(), "needs_auth".into())]),

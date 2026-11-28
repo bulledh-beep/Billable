@@ -105,6 +105,12 @@ fn with<R>(f: impl FnOnce(&mut Bridge) -> R) -> R {
     BRIDGE.with(|b| f(&mut b.borrow_mut()))
 }
 
+/// Chats working and waiting on the person, for the menu bar. None until
+/// the engine has started.
+pub fn status() -> Option<billable_agents::AgentsStatus> {
+    with(|b| b.engine.as_ref().map(Engine::status))
+}
+
 /// A message from FeedHQ's page (the web view's IPC handler, main
 /// thread). Kept for the next tick.
 pub fn from_page(message: String) {

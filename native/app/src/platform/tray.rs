@@ -48,6 +48,18 @@ fn title(seconds: f64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
+/// "Agents: 2 working · 1 needs you", or None when nothing is going on.
+fn agents_line(status: billable_agents::AgentsStatus) -> Option<String> {
+    let mut parts = Vec::new();
+    if status.working > 0 {
+        parts.push(format!("{} working", status.working));
+    }
+    if status.needs_you > 0 {
+        parts.push(format!("{} need{} you", status.needs_you, if status.needs_you == 1 { "s" } else { "" }));
+    }
+    (!parts.is_empty()).then(|| format!("Agents: {}", parts.join(" · ")))
+}
+
 /// `1h 02m 05s` / `2m 05s` (formatElapsedReadable).
 fn readable(seconds: f64) -> String {
     let s = seconds.max(0.0) as i64;
@@ -72,6 +84,11 @@ fn build_menu(cx: &App) -> Menu {
     };
     let menu = Menu::new();
     let sep = || PredefinedMenuItem::separator();
+    // Agents at work, and any waiting on you: one line that opens them.
+    if let Some(line) = crate::services::agents::status().and_then(agents_line) {
+        let _ = menu.append(&item("agents", &line, true));
+        let _ = menu.append(&sep());
+    }
     let today_item = item("today", &format!("Today: {today:.1} hrs tracked"), false);
     let open = item("open", "Open Billable", true);
     let quit = item("quit", "Quit Billable", true);
@@ -161,6 +178,11 @@ pub fn handle_events(cx: &mut App) {
             "resume" => timer::resume(cx),
             "stop" => timer::stop(cx),
             "open" => show_main_window(cx),
+            "agents" => {
+                show_main_window(cx);
+                with_main_window(cx, |w, cx| navigate_path("/content", w, cx));
+                crate::shell::content_hq::load(&format!("{}/agents", crate::shell::content_hq::home_url(cx).trim_end_matches('/')));
+            }
             "ready" => {
                 show_main_window(cx);
                 with_main_window(cx, |w, cx| navigate_path("/billing", w, cx));

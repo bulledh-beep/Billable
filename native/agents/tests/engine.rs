@@ -487,7 +487,7 @@ fn folders_and_bulk_delete() {
         return;
     };
     let hello = h.ok("hello", json!({}));
-    assert_eq!(hello["features"], json!(["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer", "code", "browser"]));
+    assert_eq!(hello["features"], json!(["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer", "limits", "schedule", "code", "browser"]));
 
     // Tools: the list comes from the agents' own config; computer use says what macOS allows.
     let tools = h.ok("tools.list", json!({}));
@@ -498,6 +498,22 @@ fn folders_and_bulk_delete() {
     let site = h.dir.join("my site");
     std::fs::create_dir_all(&site).unwrap();
     let site_s = site.to_string_lossy().to_string();
+
+    // Run when limits reset: one waiting message per chat, kept until its time
+    assert_eq!(h.ok("limits.get", json!({}))["limits"], json!([]));
+    let chat = h.ok("thread.create", json!({"agent": "claude", "model": "opus"}));
+    let chat_id = id_of(&chat);
+    let past = h.call("turn.schedule", json!({"threadId": chat_id, "text": "carry on", "at": "2020-01-01T00:00:00.000Z"}));
+    assert_eq!(past["error"]["message"], "Pick a time that hasn't passed.", "{past}");
+    let later = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    h.ok("turn.schedule", json!({"threadId": chat_id, "text": "first", "at": later}));
+    let made = h.ok("turn.schedule", json!({"threadId": chat_id, "text": "carry on", "at": later}));
+    assert_eq!(made["schedule"]["text"], "carry on");
+    let listed = h.ok("schedules.list", json!({}));
+    assert_eq!(listed["schedules"].as_array().map(Vec::len), Some(1), "{listed}");
+    h.ok("turn.unschedule", json!({"threadId": chat_id}));
+    assert_eq!(h.ok("schedules.list", json!({}))["schedules"], json!([]));
+    h.ok("thread.delete", json!({"threadId": chat_id}));
 
     // The folder must be one on this Mac
     for bad in [h.dir.join("missing").to_string_lossy().to_string(), "relative/path".to_string()] {
