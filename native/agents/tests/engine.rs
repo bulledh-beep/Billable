@@ -353,6 +353,116 @@ fn chats_end_to_end_with_fake_agents() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@e")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@e")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn review_undo_rewind_and_copies() {
+    if std::process::Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let Some(mut h) = setup("review") else {
+        return;
+    };
+    let repo = h.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    git_in(&repo, &["init", "-q"]);
+    git_in(&repo, &["add", "-A"]);
+    git_in(&repo, &["commit", "-qm", "first"]);
+    let repo_s = repo.to_string_lossy().to_string();
+    let tid = id_of(&h.ok("thread.create", json!({"agent": "claude", "model": "opus", "cwd": repo_s})));
+
+    // A turn that edits: checkpointed before, a changes item after
+    let mark = h.events.len();
+    let sent = h.ok("turn.send", json!({"threadId": tid, "text": "edit the file"}));
+    let turn = sent["turnId"].as_str().unwrap().to_string();
+    assert_eq!(h.finished(mark, &tid)["status"], "done");
+    let changed = h.wait_event(mark, |e| e["type"] == "item.added" && e["item"]["kind"] == "changes");
+    let files: Vec<(String, String)> = changed["item"]["changes"]["files"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap().into(), f["status"].as_str().unwrap().into())).collect();
+    assert_eq!(files, vec![("a.txt".into(), "modified".into()), ("new.txt".into(), "added".into())]);
+    assert_eq!(changed["item"]["turnId"], json!(turn));
+    assert_eq!((changed["item"]["changes"]["added"].clone(), changed["item"]["changes"]["removed"].clone()), (json!(2), json!(1)));
+
+    // The reply's diff and what isn't committed are the same here
+    let mine = h.ok("repo.changes", json!({"threadId": tid, "turnId": turn}));
+    assert_eq!(mine["scope"], "turn");
+    assert_eq!(mine["files"][0]["hunks"][0]["lines"], json!([{"kind": " ", "text": "one"}, {"kind": "-", "text": "two"}, {"kind": "+", "text": "TWO"}, {"kind": " ", "text": "three"}]));
+    let open = h.ok("repo.changes", json!({"threadId": tid}));
+    assert_eq!((open["scope"].clone(), open["files"].as_array().unwrap().len()), (json!("open"), 2));
+
+    // Undo one hunk, then a whole new file
+    h.ok("repo.undo", json!({"threadId": tid, "turnId": turn, "path": "a.txt", "hunk": 0}));
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+    h.ok("repo.undo", json!({"threadId": tid, "path": "new.txt"}));
+    assert!(!repo.join("new.txt").exists());
+    assert!(h.ok("repo.changes", json!({"threadId": tid}))["files"].as_array().unwrap().is_empty());
+
+    // Rewind a second turn: the files and the chat go back, the message comes back to the composer
+    let before = h.items(&tid).len();
+    let mark = h.events.len();
+    let second = h.ok("turn.send", json!({"threadId": tid, "text": "edit the file"}))["turnId"].as_str().unwrap().to_string();
+    h.finished(mark, &tid);
+    h.wait_event(mark, |e| e["type"] == "item.added" && e["item"]["kind"] == "changes");
+    let back = h.ok("thread.rewind", json!({"threadId": tid, "turnId": second}));
+    assert_eq!(back["text"], "edit the file");
+    assert_eq!(back["restored"], json!(["a.txt", "new.txt"]));
+    assert!(!repo.join("new.txt").exists());
+    assert_eq!(h.items(&tid).len(), before);
+
+    // Commit what's left, after one more edit; the browser switch reaches the launch
+    h.ok("thread.setBrowser", json!({"threadId": tid, "on": true}));
+    assert_eq!(h.ok("thread.get", json!({"threadId": tid}))["browser"], true);
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": tid, "text": "edit the file"}));
+    h.finished(mark, &tid);
+    let launches: Vec<Vec<String>> = h.log("claude").into_iter().filter(|l| l["kind"] == "launch").map(|l| serde_json::from_value(l["value"].clone()).unwrap()).collect();
+    assert!(launches.last().unwrap().contains(&"--chrome".to_string()));
+    assert!(!launches[0].contains(&"--chrome".to_string()));
+    git_in(&repo, &["config", "user.name", "T"]);
+    git_in(&repo, &["config", "user.email", "t@e"]);
+    let done = h.ok("repo.commit", json!({"threadId": tid, "message": "Agent edits"}));
+    assert_eq!(done["commit"], json!(git_in(&repo, &["rev-parse", "HEAD"])));
+    assert!(h.ok("repo.changes", json!({"threadId": tid}))["files"].as_array().unwrap().is_empty());
+
+    // A job in a separate copy, brought back in by the coordinator
+    std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::remove_file(repo.join("new.txt")).unwrap();
+    git_in(&repo, &["commit", "-qam", "back"]);
+    let lead = id_of(&h.ok("thread.create", json!({"agent": "claude", "model": "opus", "cwd": repo_s, "role": "orchestrator"})));
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": lead, "text": "copy job"}));
+    assert_eq!(h.finished(mark, &lead)["status"], "done");
+    let said: Vec<String> = h.items(&lead).iter().filter_map(|i| i["text"].as_str().map(str::to_string)).collect();
+    assert!(said.iter().any(|t| t == "Brought in a.txt, new.txt from feedhq/edit"), "{said:?}");
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\nTWO\nthree\n");
+    let job = h.ok("threads.list", json!({}))["threads"].as_array().unwrap().iter().find(|t| t["parentId"] == json!(lead)).unwrap().clone();
+    assert!(job["cwd"].as_str().unwrap().contains("worktrees"), "{job}");
+    let job_id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(h.ok("thread.get", json!({"threadId": job_id}))["copy"]["broughtIn"], true);
+    let copy_dir = PathBuf::from(job["cwd"].as_str().unwrap());
+    // Deleting the job removes its copy and branch
+    h.ok("thread.delete", json!({"threadId": lead}));
+    let until = Instant::now() + WAIT;
+    while copy_dir.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!copy_dir.exists());
+    h.engine.shutdown();
+    let _ = std::fs::remove_dir_all(&h.dir);
+}
+
 fn setup(name: &str) -> Option<Harness> {
     if !python_available() {
         eprintln!("python3 isn't available; skipping");
@@ -377,7 +487,7 @@ fn folders_and_bulk_delete() {
         return;
     };
     let hello = h.ok("hello", json!({}));
-    assert_eq!(hello["features"], json!(["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer"]));
+    assert_eq!(hello["features"], json!(["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer", "code", "browser"]));
 
     // Tools: the list comes from the agents' own config; computer use says what macOS allows.
     let tools = h.ok("tools.list", json!({}));
@@ -477,7 +587,7 @@ fn orchestrator_runs_workers() {
     let rpcs: Vec<Value> = h.log("claude").into_iter().filter(|l| l["kind"] == "rpc").map(|l| l["value"].clone()).collect();
     let tools_list = rpcs.iter().find(|r| r["method"] == "tools/list").unwrap();
     let names: Vec<&str> = tools_list["answer"]["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names.iter().filter(|n| !n.starts_with("computer_")).count(), 7, "{names:?}");
+    assert_eq!(names.iter().filter(|n| !n.starts_with("computer_")).count(), 8, "{names:?}");
     assert_eq!(names.iter().filter(|n| n.starts_with("computer_")).count(), 10);
     let result_of = |name: &str| -> Value {
         let r = rpcs.iter().find(|r| r["method"] == "tools/call" && r["params"]["name"] == name).unwrap_or_else(|| panic!("no {name}"));

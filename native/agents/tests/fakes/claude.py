@@ -192,6 +192,23 @@ while True:
         out({"type": "system", "subtype": "init", "session_id": session})
         announced = True
     mid = "msg_%d" % turns
+    if "edit the file" in asked:
+        # An agent that changes the folder it runs in.
+        with open("a.txt", "w") as f:
+            f.write("one\nTWO\nthree\n")
+        with open("new.txt", "w") as f:
+            f.write("made by the agent\n")
+        say(mid, "Edited")
+        finish()
+        continue
+    if "copy job" in asked and billable_url():
+        rpc("tools/list", {})
+        started = tool(mid, "start_agents", {"agents": [{"title": "Edit in a copy", "task": "edit the file", "copy": True}]})
+        tool(mid, "wait_for_agents", {"timeoutSeconds": 60})
+        brought = tool(mid, "bring_in", {"id": started[0]["id"]})
+        say(mid + "a", "Brought in " + ", ".join(brought["files"]) + " from " + started[0]["copy"]["branch"].split("-")[0])
+        finish()
+        continue
     if "listen while waiting" in asked and billable_url():
         listen(mid)
         continue

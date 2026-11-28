@@ -153,6 +153,7 @@ mod tests {
             divider: None,
             decision: None,
             attachments: None,
+            changes: None,
         }
     }
 

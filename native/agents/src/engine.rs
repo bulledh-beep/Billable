@@ -26,6 +26,9 @@ use std::{
 
 use serde_json::{json, Value};
 
+#[path = "engine_repo.rs"]
+mod repo;
+
 use crate::{
     attachments, claude, codex, commands, computer,
     discovery::{self, Binaries},
@@ -66,7 +69,7 @@ pub enum PickKind {
 pub type FolderPicker = Arc<dyn Fn(PickKind, FolderAnswer) + Send + Sync>;
 
 /// The `features` this engine adds to protocol v1.
-pub const FEATURES: &[&str] = &["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer"];
+pub const FEATURES: &[&str] = &["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer", "code", "browser"];
 /// At most this many chats per threads.delete.
 const MAX_BULK_DELETE: usize = 200;
 
@@ -142,6 +145,12 @@ enum Cmd {
     Steer { steer: Box<Steer>, missed: bool },
     /// An answer worked out off the engine thread.
     Answer { to: ReplyTo, result: Result<Value, ProtoError> },
+    /// A turn's folder was checkpointed (or couldn't be): its agent starts.
+    Checkpointed { thread: String, turn_id: String, prompt: String, session: Option<String>, point: Option<Box<repo::Checkpoint>> },
+    /// What a finished turn changed.
+    TurnChanged { thread: String, turn_id: String, end: String, files: Vec<crate::git::FileDiff> },
+    /// A job's copy was brought in or dropped.
+    CopyDone { thread: String, dropped: bool },
     /// A Tools change or check finished (servers.rs): the list is sent again.
     ToolsDone { to: ReplyTo, cwd: Option<PathBuf>, result: Result<Option<servers::Statuses>, String> },
     Shutdown(Sender<()>),
@@ -363,6 +372,8 @@ struct State {
     /// How each worker's latest turn ended (this run).
     worker_ends: HashMap<String, TurnStatus>,
     waits: Vec<Wait>,
+    /// Git, for checkpoints and review (None: not on this Mac).
+    git: Option<crate::git::Git>,
     asks: Vec<Ask>,
     /// Claude Code's MCP servers as they last came up: name → (status, error).
     mcp_status: servers::Statuses,
@@ -495,6 +506,7 @@ impl State {
             worker_queue: VecDeque::new(),
             worker_ends: HashMap::new(),
             waits: Vec::new(),
+            git: crate::git::Git::find(),
             asks: Vec::new(),
             mcp_status: servers::Statuses::new(),
             screen_holder: None,
@@ -664,6 +676,9 @@ impl State {
                 }
             }
             Cmd::Answer { to, result } => self.reply(&to, result),
+            Cmd::Checkpointed { thread, turn_id, prompt, session, point } => self.checkpointed(&thread, &turn_id, &prompt, session, point.map(|p| *p)),
+            Cmd::TurnChanged { thread, turn_id, end, files } => self.turn_changed(&thread, &turn_id, end, files),
+            Cmd::CopyDone { thread, dropped } => self.copy_done(&thread, dropped),
             Cmd::ToolsDone { to, cwd, result } => {
                 let result = result.map_err(ProtoError::failed).map(|checked| {
                     if let Some(checked) = checked {
@@ -808,6 +823,10 @@ impl State {
                     return;
                 }
             },
+            "repo.changes" | "repo.undo" | "repo.undoAll" | "repo.commit" | "repo.init" | "repo.bringIn" | "repo.dropCopy" | "thread.rewind" | "thread.setBrowser" => {
+                let method = req.method.clone();
+                return self.repo_request(&method, p, to);
+            }
             "computer.allow" => {
                 match p.get("which").and_then(Value::as_str) {
                     Some("screen") => computer::request_screen(),
@@ -953,7 +972,8 @@ impl State {
             }
         }
         let approvals = self.store.open_approvals(id).map_err(store_err)?;
-        Ok(json!({ "thread": thread, "items": items, "approvals": approvals }))
+        let extras = self.repo_extras(id);
+        Ok(json!({ "thread": thread, "items": items, "approvals": approvals, "browser": extras["browser"], "copy": extras["copy"] }))
     }
 
     fn check_agent(&self, agent: &str) -> Result<(), ProtoError> {
@@ -1103,6 +1123,7 @@ impl State {
         if let Some(mut run) = self.claude.remove(id) {
             run.session.stop();
         }
+        self.forget_repo_state(id);
         if let Some(c) = self.codex.as_mut() {
             c.loaded.remove(id);
         }
@@ -1144,6 +1165,7 @@ impl State {
             divider: None,
             decision: None,
             attachments: None,
+            changes: None,
         };
         fill(&mut item);
         if let Err(e) = self.store.insert_item(&item) {
@@ -1453,7 +1475,8 @@ impl State {
         (orchestrator::notes(seat, memory.as_deref()), seat.is_none())
     }
 
-    fn start_agent(&mut self, thread: &str, prompt: &str, session: Option<String>) {
+    /// Start the agent (see repo.rs's start_agent, which checkpoints first).
+    fn launch_agent(&mut self, thread: &str, prompt: &str, session: Option<String>) {
         let Some(turn) = self.turns.get(thread) else {
             return;
         };
@@ -1478,12 +1501,13 @@ impl State {
         };
         let (notes, read_only) = self.notes_for(thread);
         let coordinator = self.store.thread(thread).ok().flatten().is_some_and(|t| t.role == Some(ThreadRole::Orchestrator));
-        let launch = claude::Launch { model, effort, resume: session, mcp_url: self.mcp_url(), orchestrate_url: self.orchestrate_url(thread), notes, read_only, coordinator };
+        let chrome = !read_only && self.browser_on(thread);
+        let launch = claude::Launch { model, effort, resume: session, mcp_url: self.mcp_url(), orchestrate_url: self.orchestrate_url(thread), notes, read_only, coordinator, chrome };
         // A changed memory or seat starts a fresh process (the session resumes).
         let reuse = self.claude.get_mut(thread).is_some_and(|r| {
             let l = &r.session.launch;
             let same =
-                l.model == launch.model && l.effort == launch.effort && l.mcp_url == launch.mcp_url && l.orchestrate_url == launch.orchestrate_url && l.notes == launch.notes && l.read_only == launch.read_only && l.coordinator == launch.coordinator;
+                l.model == launch.model && l.effort == launch.effort && l.mcp_url == launch.mcp_url && l.orchestrate_url == launch.orchestrate_url && l.notes == launch.notes && l.read_only == launch.read_only && l.coordinator == launch.coordinator && l.chrome == launch.chrome;
             same && r.session.alive()
         });
         if !reuse {
@@ -2077,6 +2101,7 @@ impl State {
             let _ = a.reply.send(Err("The turn ended before the person answered.".into()));
         }
         self.emit(Event::TurnFinished { thread_id: thread.to_string(), turn_id: turn.id.clone(), status, error, usage: usage.or(turn.usage) });
+        self.after_turn(thread, &turn.id);
         // Messages the agent couldn't take mid-turn start the next turn now
         // (Stop drops them: they stay on screen, unsent).
         if let Some(waiting) = self.followups.remove(thread) {
@@ -2161,6 +2186,15 @@ impl State {
                     self.check_waits();
                     json!({ "ok": true })
                 })
+            }),
+            "bring_in" => coordinator(Ok(Value::Null)).and_then(|_| {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                self.worker_ids(&t.id, Some(&json!([id])))?;
+                let c = self.copy_of(&id).ok_or("That job works in your folder, not a copy: its changes are already here.")?;
+                let git = self.git.clone().ok_or("Git isn't on this Mac.")?;
+                let files = git.bring_in(&c.dest, &c.base, &c.root)?;
+                self.copy_done(&id, false);
+                Ok(json!({ "ok": true, "files": files }))
             }),
             "ask_person" => match self.ask_person(&t, &args) {
                 Ok(item) => return self.park_ask(thread, item, reply),
@@ -2247,7 +2281,9 @@ impl State {
             // A lookup left to itself runs at low effort.
             let effort = self.effort_for(&agent, &model, text("effort").or_else(|| (kind == WorkerKind::Lookup).then(|| "low".to_string())));
             let reason = text("reason").map(|r| one_line(&r, 140));
-            plans.push(PlanJob { title, task, agent, model, effort, kind, reason });
+            let flag = |k: &str| spec.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let (copy, browser) = (flag("copy") && kind == WorkerKind::Job, flag("browser") && agent == claude::AGENT_ID);
+            plans.push(PlanJob { title, task, agent, model, effort, kind, reason, copy, browser });
         }
         Ok(plans)
     }
@@ -2257,7 +2293,7 @@ impl State {
         let mut out = Vec::new();
         for job in jobs {
             let now = now_iso();
-            let w = Thread {
+            let mut w = Thread {
                 id: new_id("t"),
                 engine: "mac".into(),
                 title: job.title,
@@ -2280,9 +2316,27 @@ impl State {
                 // A job may do what its coordinator may.
                 mode: o.mode,
             };
+            // A separate copy: its own folder and branch. If one can't be
+            // made, it works in the shared folder and the coordinator is told.
+            let copy = job.copy.then(|| self.make_copy(o, &w.id, &w.title));
+            if let Some(Ok((dir, _))) = &copy {
+                w.cwd = Some(dir.clone());
+            }
             self.store.insert_thread(&w).map_err(|e| format!("{e:#}"))?;
+            if job.browser {
+                self.set_browser(&w.id, true);
+            }
             self.emit(Event::ThreadUpdated { thread: w.clone() });
-            out.push(json!({"id": w.id, "title": w.title, "kind": job.kind.as_str(), "agent": w.agent, "model": w.model, "effort": w.effort}));
+            let mut row = json!({"id": w.id, "title": w.title, "kind": job.kind.as_str(), "agent": w.agent, "model": w.model, "effort": w.effort});
+            match copy {
+                Some(Ok((_, branch))) => row["copy"] = json!({ "branch": branch }),
+                Some(Err(e)) => row["copy"] = json!({ "failed": e }),
+                None => {}
+            }
+            if job.browser {
+                row["browser"] = json!(true);
+            }
+            out.push(row);
             self.worker_queue.push_back((o.id.clone(), w.id, job.task));
         }
         self.pump_workers(&o.id);

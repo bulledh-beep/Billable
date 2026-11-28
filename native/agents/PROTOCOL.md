@@ -440,6 +440,31 @@ Attachment = { name, kind: "image" | "file" | "folder", path: string, size?: num
 - `cwd` is only taken from Billable itself; from the relay these use the
   chat's own folder.
 
+## Code (Mac engine, `features` "code")
+
+When a chat's folder is in a git repository, the engine checkpoints the folder before every turn (lookups excepted). A checkpoint is a git tree object built with an index of its own: no commit, ref, branch or staged change of the person's is touched, and `.gitignore` is respected. After the turn, if the folder changed, an item `{ kind: "changes", turnId, changes: { files: [{ path, oldPath?, status, added, removed }], added, removed } }` is added. `status` is added, deleted, modified or renamed.
+
+| Method | Params | Result |
+|---|---|---|
+| `repo.changes` | `{ threadId, turnId?, paths? }` | Without `turnId`: what isn't committed yet (for a job in a copy: everything since the copy was made). With it: that reply's changes (checkpoint before → after, or → now while it runs). `{ git: true, root, branch, scope: "open" \| "turn" \| "copy", files: [FileDiff], copy? }`. A folder outside git gives `{ git: false, canTrack }` |
+| `repo.undo` | `{ threadId, turnId?, path, hunk? }` | Undo one hunk (`hunk` = its index in `repo.changes` for the same scope) or the whole file (back to the scope's base; a new file is removed) |
+| `repo.undoAll` | `{ threadId, turnId?, paths? }` | Undo every file in the scope |
+| `repo.commit` | `{ threadId, message, paths? }` | `git add` and `git commit` (all changes, or `paths`), as the person's git identity → `{ commit }` |
+| `repo.init` | `{ threadId }` | Start tracking a chat's folder: `git init` and a first commit of everything |
+| `repo.bringIn` | `{ threadId }` | A job's copy → its changes applied to the repository it came from as uncommitted edits → `{ files }` |
+| `repo.dropCopy` | `{ threadId }` | Remove a job's copy and branch; the chat goes back to the repository's own folder |
+| `thread.rewind` | `{ threadId, turnId }` | Not while it runs. The folder goes back to that reply's checkpoint, the chat's items from that turn on are deleted, and the agent starts fresh next time (with a handoff of what's left) → `{ removed, restored: [paths], text?, attachments? }` (the message, to put back in the composer) |
+
+`FileDiff` = `{ path, oldPath?, status, added, removed, binary, tooBig, hunks: [{ header, oldStart, oldLines, newStart, newLines, lines: [{ kind: " " \| "+" \| "-", text }] }] }`. A file over 3,000 diff lines keeps its counts with `tooBig: true` and no hunks.
+
+Jobs: a `start_agents` / `propose_plan` job may say `copy: true` (a separate git worktree on branch `feedhq/<title>-<id>`, from the last commit) and `browser: true`. The coordinator has `bring_in { id }` to bring a checked job's copy in. Deleting a job removes its copy and branch. `thread.get` adds `copy: { branch, into, broughtIn }` for a job in a copy.
+
+Edit steps (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`, Codex's `apply_patch`) carry their input in `ToolInfo.input` (up to 60,000 characters) for an inline diff.
+
+## Browser (Mac engine, `features` "browser")
+
+`thread.setBrowser { threadId, on }` → `{ browser }`. A Claude chat with it on starts Claude Code with `--chrome` (Claude in Chrome: the person's own Chrome and its extension; its tools ask as usual). `thread.get` adds `browser`. Codex has no browser.
+
 ## Handoff when switching agents mid-chat
 
 (Rules adapted from T3 Code's portable handoffs, MIT, © T3 Tools Inc.)

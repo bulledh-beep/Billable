@@ -348,6 +348,32 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_meta(&self, key: &str) -> anyhow::Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Every (key, value) whose key starts with `prefix`, in key order.
+    pub fn meta_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete_meta_with_prefix(&self, prefix: &str) -> anyhow::Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1", [prefix])?;
+        Ok(())
+    }
+
+    /// Delete a chat's items from `item_id` on (rewind). Returns how many.
+    pub fn delete_items_from(&self, thread_id: &str, item_id: &str) -> anyhow::Result<usize> {
+        let seq: Option<i64> = self.conn.query_row("SELECT seq FROM items WHERE id = ?1 AND thread_id = ?2", [item_id, thread_id], |r| r.get(0)).optional()?;
+        let Some(seq) = seq else {
+            return Ok(0);
+        };
+        Ok(self.conn.execute("DELETE FROM items WHERE thread_id = ?1 AND seq >= ?2", params![thread_id, seq])?)
+    }
+
     // ---------- Start-up ----------
 
     /// Billable was closed (or crashed) while these chats were busy: their
@@ -406,6 +432,7 @@ mod tests {
             divider: None,
             decision: None,
             attachments: None,
+            changes: None,
         }
     }
 
