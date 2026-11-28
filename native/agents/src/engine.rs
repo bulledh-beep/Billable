@@ -153,6 +153,14 @@ enum Cmd {
 pub struct Engine {
     tx: Sender<Cmd>,
     remote: Arc<Mutex<Option<Sender<String>>>>,
+    status: Arc<Mutex<AgentsStatus>>,
+}
+
+/// What the menu bar shows: chats working, and chats waiting on the person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentsStatus {
+    pub working: usize,
+    pub needs_you: usize,
 }
 
 impl Engine {
@@ -165,6 +173,8 @@ impl Engine {
         let (out_tx, out_rx) = mpsc::channel();
         let remote: Arc<Mutex<Option<Sender<String>>>> = Arc::default();
         let (state_tx, state_remote) = (tx.clone(), remote.clone());
+        let status: Arc<Mutex<AgentsStatus>> = Arc::default();
+        let state_status = status.clone();
         std::thread::Builder::new().name("agents-engine".into()).spawn(move || {
             // Requests wait in the channel while FeedHQ's issuer is looked up.
             let issuer = issuer_for(&cfg, &store);
@@ -183,9 +193,15 @@ impl Engine {
             });
             let relay = Relay::start(auth.clone(), Some(hook)).map_err(|e| eprintln!("[agents] the FeedHQ relay didn't start: {e}")).ok();
             let mut state = State::new(cfg, store, state_tx, out_tx, state_remote, auth, relay);
+            state.shared_status = state_status;
             state.run(rx)
         })?;
-        Ok((Engine { tx, remote }, out_rx))
+        Ok((Engine { tx, remote, status }, out_rx))
+    }
+
+    /// Chats working and waiting on the person, as of the engine's last tick.
+    pub fn status(&self) -> AgentsStatus {
+        self.status.lock().map(|s| *s).unwrap_or_default()
     }
 
     /// A request from the web view (a JSON envelope).
@@ -380,6 +396,8 @@ struct State {
     schedules: Vec<crate::limits::Schedule>,
     /// Keeps the Mac awake while a turn runs (keeper.rs).
     keeper: crate::keeper::Keeper,
+    /// What [`Engine::status`] reads (the menu bar).
+    shared_status: Arc<Mutex<AgentsStatus>>,
 }
 
 fn device_name() -> Option<String> {
@@ -510,6 +528,7 @@ impl State {
             limits: Vec::new(),
             schedules: Vec::new(),
             keeper: crate::keeper::Keeper::default(),
+            shared_status: Arc::default(),
         }
     }
 
@@ -708,6 +727,11 @@ impl State {
         }
         self.sign_ins.retain(|_, (_, at)| now.duration_since(*at) < SIGN_IN_LIMIT);
         self.keeper.set(!self.turns.is_empty());
+        let waiting: std::collections::HashSet<&str> = self.approvals.values().map(|a| a.thread.as_str()).collect();
+        let status = AgentsStatus { working: self.turns.len(), needs_you: waiting.len() };
+        if let Ok(mut shared) = self.shared_status.lock() {
+            *shared = status;
+        }
         if !self.schedules.is_empty() {
             self.run_schedules();
         }
