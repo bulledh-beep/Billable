@@ -66,7 +66,7 @@ pub enum PickKind {
 pub type FolderPicker = Arc<dyn Fn(PickKind, FolderAnswer) + Send + Sync>;
 
 /// The `features` this engine adds to protocol v1.
-pub const FEATURES: &[&str] = &["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer"];
+pub const FEATURES: &[&str] = &["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer", "limits", "schedule"];
 /// At most this many chats per threads.delete.
 const MAX_BULK_DELETE: usize = 200;
 
@@ -153,6 +153,14 @@ enum Cmd {
 pub struct Engine {
     tx: Sender<Cmd>,
     remote: Arc<Mutex<Option<Sender<String>>>>,
+    status: Arc<Mutex<AgentsStatus>>,
+}
+
+/// What the menu bar shows: chats working, and chats waiting on the person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentsStatus {
+    pub working: usize,
+    pub needs_you: usize,
 }
 
 impl Engine {
@@ -165,6 +173,8 @@ impl Engine {
         let (out_tx, out_rx) = mpsc::channel();
         let remote: Arc<Mutex<Option<Sender<String>>>> = Arc::default();
         let (state_tx, state_remote) = (tx.clone(), remote.clone());
+        let status: Arc<Mutex<AgentsStatus>> = Arc::default();
+        let state_status = status.clone();
         std::thread::Builder::new().name("agents-engine".into()).spawn(move || {
             // Requests wait in the channel while FeedHQ's issuer is looked up.
             let issuer = issuer_for(&cfg, &store);
@@ -183,9 +193,15 @@ impl Engine {
             });
             let relay = Relay::start(auth.clone(), Some(hook)).map_err(|e| eprintln!("[agents] the FeedHQ relay didn't start: {e}")).ok();
             let mut state = State::new(cfg, store, state_tx, out_tx, state_remote, auth, relay);
+            state.shared_status = state_status;
             state.run(rx)
         })?;
-        Ok((Engine { tx, remote }, out_rx))
+        Ok((Engine { tx, remote, status }, out_rx))
+    }
+
+    /// Chats working and waiting on the person, as of the engine's last tick.
+    pub fn status(&self) -> AgentsStatus {
+        self.status.lock().map(|s| *s).unwrap_or_default()
     }
 
     /// A request from the web view (a JSON envelope).
@@ -374,6 +390,14 @@ struct State {
     grants: HashMap<String, HashSet<String>>,
     /// Open "Let this chat use …?" cards: item id → (thread, grant).
     computer_cards: HashMap<String, (String, String)>,
+    /// The plan meter: each limit window as last reported (limits.rs).
+    limits: Vec<crate::limits::Limit>,
+    /// Messages to send at a set time; saved in meta "schedules".
+    schedules: Vec<crate::limits::Schedule>,
+    /// Keeps the Mac awake while a turn runs (keeper.rs).
+    keeper: crate::keeper::Keeper,
+    /// What [`Engine::status`] reads (the menu bar).
+    shared_status: Arc<Mutex<AgentsStatus>>,
 }
 
 fn device_name() -> Option<String> {
@@ -501,6 +525,10 @@ impl State {
             claude_commands: Vec::new(),
             grants: HashMap::new(),
             computer_cards: HashMap::new(),
+            limits: Vec::new(),
+            schedules: Vec::new(),
+            keeper: crate::keeper::Keeper::default(),
+            shared_status: Arc::default(),
         }
     }
 
@@ -526,6 +554,9 @@ impl State {
 
     fn start_up(&mut self) {
         let now = now_iso();
+        // Messages the person scheduled before Billable closed: sent when due
+        // (or reported, if Billable was closed past their time).
+        self.schedules = self.store.meta("schedules").ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         match self.store.recover_after_restart(&now) {
             Ok(ids) => {
                 for id in ids {
@@ -695,6 +726,15 @@ impl State {
             }
         }
         self.sign_ins.retain(|_, (_, at)| now.duration_since(*at) < SIGN_IN_LIMIT);
+        self.keeper.set(!self.turns.is_empty());
+        let waiting: std::collections::HashSet<&str> = self.approvals.values().map(|a| a.thread.as_str()).collect();
+        let status = AgentsStatus { working: self.turns.len(), needs_you: waiting.len() };
+        if let Ok(mut shared) = self.shared_status.lock() {
+            *shared = status;
+        }
+        if !self.schedules.is_empty() {
+            self.run_schedules();
+        }
         if !self.waits.is_empty() {
             self.check_waits();
         }
@@ -744,6 +784,10 @@ impl State {
             "turn.stop" => params::<TurnStopParams>(p).and_then(|p| self.turn_stop_with(&p.thread_id, p.jobs.unwrap_or(true))),
             "approval.answer" => params::<ApprovalAnswerParams>(p).and_then(|p| self.approval_answer(p)),
             "decision.answer" => params::<DecisionAnswerParams>(p).and_then(|p| self.decision_answer(p)),
+            "limits.get" => Ok(json!({ "limits": self.limits })),
+            "schedules.list" => Ok(json!({ "schedules": self.schedules })),
+            "turn.schedule" => params::<TurnScheduleParams>(p).and_then(|p| self.turn_schedule(p)),
+            "turn.unschedule" => params::<ThreadIdParams>(p).and_then(|p| self.turn_unschedule(&p.thread_id)),
             "memory.get" => params::<MemoryGetParams>(p).and_then(|p| self.memory_get(&p.project_id)),
             "memory.set" => params::<MemorySetParams>(p).and_then(|p| self.memory_set(&p.project_id, &p.text)),
             "agents.refresh" => {
@@ -1165,6 +1209,60 @@ impl State {
     }
 
     // ---------- Turns ----------
+
+    // ---------- Run when limits reset (limits.rs) ----------
+
+    fn save_schedules(&mut self) {
+        let _ = self.store.set_meta("schedules", &serde_json::to_string(&self.schedules).unwrap_or_else(|_| "[]".into()));
+        self.emit(Event::SchedulesUpdated { schedules: self.schedules.clone() });
+    }
+
+    /// One waiting message per chat; a new one replaces it.
+    fn turn_schedule(&mut self, p: TurnScheduleParams) -> Result<Value, ProtoError> {
+        let thread = self.thread(&p.thread_id)?;
+        let when = crate::limits::check(&p.text, &p.at, chrono::Utc::now().timestamp()).map_err(ProtoError::bad_request)?;
+        let at = chrono::DateTime::from_timestamp(when, 0).map(crate::util::iso).unwrap_or(p.at);
+        self.schedules.retain(|s| s.thread_id != thread.id);
+        let schedule = crate::limits::Schedule { thread_id: thread.id, text: p.text.trim().to_string(), at };
+        self.schedules.push(schedule.clone());
+        self.save_schedules();
+        Ok(json!({ "schedule": schedule }))
+    }
+
+    fn turn_unschedule(&mut self, thread_id: &str) -> Result<Value, ProtoError> {
+        let before = self.schedules.len();
+        self.schedules.retain(|s| s.thread_id != thread_id);
+        if self.schedules.len() != before {
+            self.save_schedules();
+        }
+        Ok(json!({}))
+    }
+
+    /// Sends what's due. A chat still working waits for its turn to end;
+    /// one found long overdue (Billable was closed) isn't sent, and says so.
+    fn run_schedules(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        let due: Vec<crate::limits::Schedule> = self.schedules.iter().filter(|s| crate::limits::secs(&s.at).is_none_or(|at| at <= now) && !self.turns.contains_key(&s.thread_id)).cloned().collect();
+        if due.is_empty() {
+            return;
+        }
+        self.schedules.retain(|s| !due.contains(s));
+        self.save_schedules();
+        for s in due {
+            let late = crate::limits::secs(&s.at).is_none_or(|at| now - at > crate::limits::STALE_SECS);
+            if late {
+                let _ = self.add_item(&s.thread_id, None, ItemKind::Error, Some("A scheduled message didn't send: Billable was closed at its time.".into()), |_| {});
+                continue;
+            }
+            let params = TurnSendParams { thread_id: s.thread_id.clone(), text: s.text, agent: None, model: None, effort: None, attachments: Vec::new() };
+            match self.begin_turn(params) {
+                Ok(begun) => self.launch(begun),
+                Err(e) => {
+                    let _ = self.add_item(&s.thread_id, None, ItemKind::Error, Some(format!("A scheduled message didn't send: {}", e.message)), |_| {});
+                }
+            }
+        }
+    }
 
     fn turn_send(&mut self, p: TurnSendParams, to: &ReplyTo) -> Result<(), ProtoError> {
         if self.worker_queue.iter().any(|(_, w, _)| *w == p.thread_id) {
@@ -1827,6 +1925,10 @@ impl State {
                 if let Some(t) = self.turns.get_mut(thread) {
                     t.usage = Some(u);
                 }
+            }
+            DriverEvent::Limit(limit) => {
+                crate::limits::merge(&mut self.limits, limit);
+                self.emit(Event::LimitsUpdated { limits: self.limits.clone() });
             }
             DriverEvent::Error(m) => {
                 if let Some(t) = self.turns.get_mut(thread) {

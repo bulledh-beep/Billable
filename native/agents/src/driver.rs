@@ -31,6 +31,8 @@ pub enum DriverEvent {
     McpStatus(Vec<(String, String)>),
     /// The slash commands the agent offers (Claude Code's init).
     Commands(Vec<String>),
+    /// Where the person's plan stands (limits.rs), as the agent reported it.
+    Limit(crate::limits::Limit),
     /// A problem worth showing that doesn't end the turn by itself.
     Error(String),
     /// A turn's result. `more`: messages sent while it worked still wait,

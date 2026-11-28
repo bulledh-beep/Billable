@@ -11,6 +11,8 @@ pub mod engine;
 pub mod guard;
 pub mod handoff;
 pub mod http;
+pub mod keeper;
+pub mod limits;
 pub mod oauth;
 pub mod orchestrator;
 pub mod process;
@@ -23,7 +25,7 @@ pub mod store;
 pub mod tools;
 pub mod util;
 
-pub use engine::{Engine, EngineConfig, FolderAnswer, FolderPicker, PickKind};
+pub use engine::{AgentsStatus, Engine, EngineConfig, FolderAnswer, FolderPicker, PickKind};
 pub use oauth::{CLIENT_ID, REDIRECT_URI};
 pub use remote::{RemoteEngine, RemoteLink, RemoteState};
 pub use secrets::{MemorySecrets, SecretStore, KEYCHAIN_SERVICE};
