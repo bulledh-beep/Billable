@@ -74,6 +74,19 @@ pub enum Tapback {
 
 pub const ACCESSIBILITY: &str = "Billable can't add tapbacks. Turn on Accessibility for Billable in System Settings, Privacy & Security.";
 
+/// The macOS permission a texting problem is about, for FeedHQ.
+pub fn needs(problem: &str) -> Option<&'static str> {
+    if problem == FULL_DISK {
+        Some("full_disk_access")
+    } else if problem == ACCESSIBILITY {
+        Some("accessibility")
+    } else if problem.contains("Automation") {
+        Some("automation")
+    } else {
+        None
+    }
+}
+
 /// The number key for a tapback in Messages' Cmd-T picker.
 pub fn tapback_key(kind: &str) -> Option<&'static str> {
     Some(match kind {
@@ -280,6 +293,11 @@ impl Run {
             }
             if let Some(t) = tapbacks {
                 body["tapbacks"] = json!(t);
+            }
+            // A permission macOS took away (after an update, say), so FeedHQ
+            // can tell the person on their phone.
+            if let Some(need) = problem.as_deref().or(last_problem.as_deref()).and_then(needs) {
+                body["needs"] = json!(need);
             }
             body["texting"] = json!(if saved.off { "off" } else if claim { "claim" } else { "auto" });
             let res = http
@@ -1012,6 +1030,9 @@ mod tests {
         assert!(!tapback_landed(&db, "G1", "love", 3));
         assert_eq!(tapback_key("question"), Some("6"));
         assert_eq!(tapback_key("wave"), None);
+        assert_eq!(needs(FULL_DISK), Some("full_disk_access"));
+        assert_eq!(needs(ACCESSIBILITY), Some("accessibility"));
+        assert_eq!(needs("Messages couldn't send it: timeout"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

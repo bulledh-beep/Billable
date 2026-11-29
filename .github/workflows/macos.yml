@@ -106,6 +106,12 @@ jobs:
           path: ${{ runner.temp }}/slices
 
       - name: Build universal app and DMG
+        env:
+          BILLABLE_SIGNING_P12: ${{ secrets.BILLABLE_SIGNING_P12 }}
+          BILLABLE_SIGNING_PASSWORD: ${{ secrets.BILLABLE_SIGNING_PASSWORD }}
+          # What ships must carry Billable's certificate, or macOS drops its
+          # permissions on every update.
+          BILLABLE_REQUIRE_SIGNING: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && '1' || '' }}
         run: BILLABLE_SLICES="$RUNNER_TEMP/slices" scripts/bundle.sh
 
       - name: Check both architectures are in the app
@@ -119,6 +125,7 @@ jobs:
             vtool -arch "$A" -show-build "$BIN" | grep -q 'minos 12.0'
           done
           codesign --verify --deep --strict --verbose=2 release/Billable.app
+          codesign -d -r- release/Billable.app
           # Without these, WebKit refuses FeedHQ's dictation before macOS can ask.
           plutil -extract NSMicrophoneUsageDescription raw release/Billable.app/Contents/Info.plist
           plutil -extract NSSpeechRecognitionUsageDescription raw release/Billable.app/Contents/Info.plist
@@ -140,6 +147,32 @@ jobs:
           name: Billable-universal-dmg
           path: native/release/*.dmg
           if-no-files-found: error
+
+      # The signing path, with a throwaway certificate: two separate builds
+      # must carry the same designated requirement, which is what macOS
+      # keys Full Disk Access and Accessibility on.
+      - name: Two builds keep the same signature requirement
+        if: github.event_name == 'pull_request'
+        run: |
+          T=$(mktemp -d)
+          printf '[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ext\n[dn]\nCN=Billable Test Signing\n[ext]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n' > "$T/cfg"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$T/key.pem" -out "$T/cert.pem" -days 30 -config "$T/cfg" 2>/dev/null
+          LEGACY=$(openssl version | grep -q '^OpenSSL 3' && echo -legacy || true)
+          openssl pkcs12 -export $LEGACY -inkey "$T/key.pem" -in "$T/cert.pem" -name test -out "$T/t.p12" -passout pass:test
+          export BILLABLE_SIGNING_SHA1=$(openssl x509 -in "$T/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+          export BILLABLE_SIGNING_P12=$(base64 < "$T/t.p12" | tr -d '\n') BILLABLE_SIGNING_PASSWORD=test BILLABLE_REQUIRE_SIGNING=1
+          for n in 1 2; do
+            BILLABLE_SLICES="$RUNNER_TEMP/slices" scripts/bundle.sh --no-dmg
+            codesign --verify --deep --strict release/Billable.app
+            codesign -d -r- release/Billable.app 2>&1 | grep '^designated' > "$T/req$n"
+            # A different build each time (as an update is).
+            echo "build $n" > release/Billable.app/Contents/Resources/build.txt
+            codesign -d --verbose=4 release/Billable.app 2>&1 | grep -i '^CDHash' || true
+          done
+          cat "$T/req1"
+          diff "$T/req1" "$T/req2"
+          grep -qi "identifier \"com.billable.app\" and certificate leaf = H\"$BILLABLE_SIGNING_SHA1\"" "$T/req1"
+          scripts/smoke-test.sh release/Billable.app arm64
 
   intel:
     name: Intel Mac (tests and screens)
