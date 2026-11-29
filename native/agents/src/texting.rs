@@ -294,7 +294,7 @@ struct Run {
     status: Arc<Mutex<TextStatus>>,
     say: Arc<Mutex<Option<bool>>>,
     poke: Arc<AtomicBool>,
-    /// Where files are saved before Messages sends them (~/FeedHQ/Sent).
+    /// Where files are saved before Messages sends them (~/Pictures/FeedHQ).
     files_dir: PathBuf,
 }
 
@@ -304,7 +304,9 @@ fn sent_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("BILLABLE_TEXT_FILES") {
         return PathBuf::from(dir);
     }
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("FeedHQ/Sent")
+    // Messages is sandboxed: a file sent from outside the folders it may
+    // read (Pictures is one) goes as an empty bubble or not at all.
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Pictures/FeedHQ")
 }
 
 /// Drop sent files after a day (Messages keeps its own copy).
@@ -763,30 +765,26 @@ impl Default for MacMessages {
 
 impl Messages for MacMessages {
     fn send_file(&mut self, handle: &str, path: &Path) -> Result<(), String> {
-        // The path and handle go in as arguments, never into the script.
-        let script = [
-            "on run argv",
-            "set f to POSIX file (item 1 of argv)",
-            "tell application \"Messages\"",
-            "set svc to 1st account whose service type = iMessage",
-            "send f to participant (item 2 of argv) of svc",
-            "end tell",
-            "end run",
-        ];
-        let mut cmd = Command::new("/usr/bin/osascript");
-        for line in script {
-            cmd.arg("-e").arg(line);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // Sent counts only once Messages has the file in a message of its
+        // own: `send` returns fine even when it drops it.
+        let mut why = format!("Messages didn't send {name}.");
+        for _ in 0..2 {
+            let top = top_row(&self.db).ok_or_else(|| FULL_DISK.to_string())?;
+            osa_send_file(handle, path)?;
+            let began = std::time::Instant::now();
+            while began.elapsed() < FILE_LANDS {
+                match file_landed(&self.db, top, &name) {
+                    Some(Ok(())) => return Ok(()),
+                    Some(Err(code)) => {
+                        why = format!("Messages couldn't send {name} (error {code}).");
+                        break;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(500)),
+                }
+            }
         }
-        let out = cmd.arg(path).arg(handle).output().map_err(|e| format!("Couldn't run Messages: {e}"))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(if err.contains("-1743") || err.contains("Not authorized") {
-            "Billable isn't allowed to control Messages. Allow it in System Settings, Privacy & Security, Automation.".into()
-        } else {
-            format!("Messages couldn't send the file: {}", clip(err.trim(), 300))
-        })
+        Err(why)
     }
 
     fn tapback(&mut self, row: i64, kind: &str) -> Result<(), Tapback> {
@@ -908,6 +906,68 @@ pub fn tapback_landed(db: &Path, guid: &str, kind: &str, after: i64) -> bool {
     )
     .map(|n| n > 0)
     .unwrap_or(false)
+}
+
+/// How long a sent file has to show up in Messages' database.
+const FILE_LANDS: Duration = Duration::from_secs(20);
+
+fn osa_send_file(handle: &str, path: &Path) -> Result<(), String> {
+    // The path and handle go in as arguments, never into the script.
+    let script = [
+        "on run argv",
+        "set f to POSIX file (item 1 of argv)",
+        "tell application \"Messages\"",
+        "set svc to 1st account whose service type = iMessage",
+        "send f to participant (item 2 of argv) of svc",
+        "end tell",
+        "end run",
+    ];
+    let mut cmd = Command::new("/usr/bin/osascript");
+    for line in script {
+        cmd.arg("-e").arg(line);
+    }
+    let out = cmd.arg(path).arg(handle).output().map_err(|e| format!("Couldn't run Messages: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(if err.contains("-1743") || err.contains("Not authorized") {
+        "Billable isn't allowed to control Messages. Allow it in System Settings, Privacy & Security, Automation.".into()
+    } else {
+        format!("Messages couldn't send the file: {}", clip(err.trim(), 300))
+    })
+}
+
+/// The newest message row in Messages' database.
+pub fn top_row(db: &Path) -> Option<i64> {
+    use rusqlite::{Connection, OpenFlags};
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).ok()
+}
+
+/// Whether a file called `name` went out from this Mac after row `after`:
+/// None while there's no such message yet, Err with Messages' error code
+/// when it failed (the message's error, or a failed transfer).
+pub fn file_landed(db: &Path, after: i64, name: &str) -> Option<Result<(), i64>> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let (error, state): (i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(m.error, 0), COALESCE(a.transfer_state, 0) FROM message m \
+             JOIN message_attachment_join j ON j.message_id = m.ROWID JOIN attachment a ON a.ROWID = j.attachment_id \
+             WHERE m.ROWID > ?1 AND m.is_from_me = 1 AND a.transfer_name = ?2 ORDER BY m.ROWID DESC LIMIT 1",
+            rusqlite::params![after, name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()??;
+    Some(if error != 0 {
+        Err(error)
+    } else if state == 6 {
+        Err(-6)
+    } else {
+        Ok(())
+    })
 }
 
 pub fn read_chat_db(db: &Path, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
@@ -1136,6 +1196,40 @@ mod tests {
 
     fn add(db: &Path, sql: &str) {
         rusqlite::Connection::open(db).unwrap().execute_batch(sql).unwrap();
+    }
+
+    #[test]
+    fn a_sent_file_counts_once_messages_has_it() {
+        let dir = std::env::temp_dir().join(format!("billable-texting-landed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chat.db");
+        add(&db, "CREATE TABLE message (ROWID INTEGER PRIMARY KEY, is_from_me INTEGER, error INTEGER);
+                  CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, transfer_name TEXT, transfer_state INTEGER);
+                  CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+                  INSERT INTO message VALUES (1, 1, 0); INSERT INTO attachment VALUES (1, '01-01.png', 5);
+                  INSERT INTO message_attachment_join VALUES (1, 1);");
+        let top = top_row(&db).unwrap();
+        assert_eq!(top, 1);
+        // An older send of the same name doesn't count.
+        assert_eq!(file_landed(&db, top, "01-01.png"), None);
+        // Messages took it (still uploading is fine).
+        add(&db, "INSERT INTO message VALUES (2, 1, 0); INSERT INTO attachment VALUES (2, '01-01.png', 1);
+                  INSERT INTO message_attachment_join VALUES (2, 2);");
+        assert_eq!(file_landed(&db, top, "01-01.png"), Some(Ok(())));
+        // A text from the person with that name isn't ours.
+        assert_eq!(file_landed(&db, top, "02-x.png"), None);
+        add(&db, "INSERT INTO message VALUES (3, 0, 0); INSERT INTO attachment VALUES (3, '02-x.png', 5);
+                  INSERT INTO message_attachment_join VALUES (3, 3);");
+        assert_eq!(file_landed(&db, top, "02-x.png"), None);
+        // Failed: the message's error, or a failed transfer.
+        add(&db, "INSERT INTO message VALUES (4, 1, 22); INSERT INTO attachment VALUES (4, '03-y.png', 0);
+                  INSERT INTO message_attachment_join VALUES (4, 4);
+                  INSERT INTO message VALUES (5, 1, 0); INSERT INTO attachment VALUES (5, '04-z.pdf', 6);
+                  INSERT INTO message_attachment_join VALUES (5, 5);");
+        assert_eq!(file_landed(&db, top, "03-y.png"), Some(Err(22)));
+        assert_eq!(file_landed(&db, top, "04-z.pdf"), Some(Err(-6)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

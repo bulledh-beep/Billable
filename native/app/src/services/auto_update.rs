@@ -1,5 +1,5 @@
 //! "Install updates automatically" (Settings → Updates), for a Mac nobody
-//! sits at. With it on, Billable looks for a new release every 15 minutes
+//! sits at. With it on, Billable looks for a new release every minute
 //! (and straight away when the switch goes on) and,
 //! when there is one, installs it and relaunches by itself, the same way
 //! "Install and relaunch" does (`updater::install`). It waits until that is
@@ -7,7 +7,7 @@
 //!
 //! - no agent is working (a job would be cut off mid-step);
 //! - Billable's data isn't being saved to or brought in from FeedHQ;
-//! - nobody has touched the keyboard or mouse for 10 minutes, so it never
+//! - nobody has touched the keyboard or mouse for 2 minutes, so it never
 //!   restarts under someone's hands.
 //!
 //! A running timer is no reason to wait: it lives in the database and keeps
@@ -25,16 +25,16 @@ use gpui::{App, AsyncApp};
 use crate::{services::updater, store};
 
 /// The first look, a little after launch.
-const FIRST_CHECK: Duration = Duration::from_secs(3 * 60);
-/// Between looks while there is nothing new.
-const EVERY: Duration = Duration::from_secs(15 * 60);
+const FIRST_CHECK: Duration = Duration::from_secs(60);
+/// Between looks while there is nothing new (a 304 from GitHub, free).
+const EVERY: Duration = Duration::from_secs(60);
 /// How often the loop wakes to see whether a look is due (or the switch
 /// just went on).
-const TICK: Duration = Duration::from_secs(20);
+const TICK: Duration = Duration::from_secs(15);
 /// Between tries while an update is waiting for a safe moment.
-const WHILE_WAITING: Duration = Duration::from_secs(5 * 60);
+const WHILE_WAITING: Duration = Duration::from_secs(60);
 /// How long the Mac must have been left alone.
-const IDLE_FOR_SECS: f64 = 10.0 * 60.0;
+const IDLE_FOR_SECS: f64 = 2.0 * 60.0;
 
 /// Where an automatic update stands, for Settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +53,7 @@ impl Note {
                 match why {
                     Wait::AgentsWorking => "when no agent is working",
                     Wait::DataSyncing => "when data sync finishes",
-                    Wait::InUse => "once this Mac is left alone for 10 minutes",
+                    Wait::InUse => "once this Mac is left alone for 2 minutes",
                 }
             ),
             Note::Failed { version, error } => format!("Couldn't install {version}: {error}"),
@@ -135,7 +135,7 @@ pub fn start(cx: &mut App) {
         loop {
             cx.background_executor().timer(TICK).await;
             let on = cx.update(|cx| enabled(cx));
-            // Just switched on: look now rather than in up to 15 minutes.
+            // Just switched on: look now.
             if on && !was_on {
                 due = Instant::now();
             }
@@ -191,14 +191,14 @@ mod tests {
         assert_eq!(blocker(1, false, Some(3600.0)), Some(Wait::AgentsWorking));
         assert_eq!(blocker(0, true, Some(3600.0)), Some(Wait::DataSyncing));
         assert_eq!(blocker(0, false, Some(30.0)), Some(Wait::InUse));
-        assert_eq!(blocker(0, false, Some(601.0)), None);
+        assert_eq!(blocker(0, false, Some(121.0)), None);
         assert_eq!(blocker(0, false, None), None);
     }
 
     #[test]
     fn says_what_an_update_waits_for() {
         assert_eq!(Note::Waiting { version: "2.8.4".into(), why: Wait::AgentsWorking }.line(), "2.8.4 installs when no agent is working");
-        assert_eq!(Note::Waiting { version: "2.8.4".into(), why: Wait::InUse }.line(), "2.8.4 installs once this Mac is left alone for 10 minutes");
+        assert_eq!(Note::Waiting { version: "2.8.4".into(), why: Wait::InUse }.line(), "2.8.4 installs once this Mac is left alone for 2 minutes");
         assert_eq!(Note::Failed { version: "2.8.4".into(), error: "No space".into() }.line(), "Couldn't install 2.8.4: No space");
     }
 
