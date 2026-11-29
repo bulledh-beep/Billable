@@ -153,6 +153,8 @@ enum Cmd {
     CopyDone { thread: String, dropped: bool },
     /// A Tools change or check finished (servers.rs): the list is sent again.
     ToolsDone { to: ReplyTo, cwd: Option<PathBuf>, result: Result<Option<servers::Statuses>, String> },
+    /// A job the person texted START to (texting.rs).
+    TextJob { title: String, prompt: String, reply: Sender<Result<String, String>> },
     Shutdown(Sender<()>),
 }
 
@@ -238,6 +240,14 @@ impl Engine {
         if self.tx.send(Cmd::Shutdown(tx)).is_ok() {
             let _ = rx.recv_timeout(Duration::from_secs(3));
         }
+    }
+}
+
+impl crate::texting::TextEngine for Engine {
+    fn start_job(&self, title: &str, prompt: &str) -> Result<String, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(Cmd::TextJob { title: title.to_string(), prompt: prompt.to_string(), reply }).map_err(|_| "Billable's agents have stopped.".to_string())?;
+        rx.recv_timeout(Duration::from_secs(20)).map_err(|_| "Billable's agents didn't answer.".to_string())?
     }
 }
 
@@ -691,6 +701,9 @@ impl State {
                 self.emit(Event::FeedhqStatus { connected: self.auth.connected(), account: self.auth.account() });
             }
             Cmd::Orchestrate { thread, call, reply } => self.orchestrate(&thread, call, reply),
+            Cmd::TextJob { title, prompt, reply } => {
+                let _ = reply.send(self.text_job(&title, &prompt));
+            }
             Cmd::FolderPicked { to, path } => self.reply(&to, Ok(json!({ "path": path.map(|p| p.to_string_lossy().to_string()) }))),
             Cmd::Downloaded { begun, failed } => match failed {
                 None => self.launch(*begun),
@@ -1284,6 +1297,27 @@ impl State {
                 }
             }
         }
+    }
+
+    /// A chat for a job the person texted START to: Claude when it's ready,
+    /// else Codex, on its default model, started with the job's prompt.
+    fn text_job(&mut self, title: &str, prompt: &str) -> Result<String, String> {
+        let agent = ["claude", "codex"]
+            .iter()
+            .find_map(|id| self.agents.iter().find(|a| a.id == *id && a.installed && a.signed_in))
+            .cloned()
+            .ok_or_else(|| "Neither Claude Code nor Codex is signed in on this Mac.".to_string())?;
+        let prompt = if prompt.trim().is_empty() { title } else { prompt };
+        let made = self
+            .thread_create(ThreadCreateParams { agent: agent.id.clone(), model: agent.default_model.clone(), effort: None, cwd: None, role: None, project_id: None, mode: None })
+            .map_err(|e| e.message)?;
+        let id = made["thread"]["id"].as_str().unwrap_or_default().to_string();
+        if !title.trim().is_empty() {
+            let _ = self.thread_update(ThreadUpdateParams { thread_id: id.clone(), title: Some(title.to_string()), ..Default::default() });
+        }
+        let begun = self.begin_turn(TurnSendParams { thread_id: id.clone(), text: prompt.to_string(), agent: None, model: None, effort: None, attachments: Vec::new() }).map_err(|e| e.message)?;
+        self.launch(begun);
+        Ok(id)
     }
 
     fn turn_send(&mut self, p: TurnSendParams, to: &ReplyTo) -> Result<(), ProtoError> {

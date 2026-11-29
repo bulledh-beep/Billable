@@ -1,0 +1,587 @@
+//! Texting FeedHQ through this Mac (FeedHQ docs/bots.md, "Texting through
+//! the Mac"). While phone sync is connected, Billable checks in with
+//! `POST /api/bots/texts` (Bearer bhq_…) about every 15 seconds:
+//!
+//! - it sends what the person texted to this Mac's Messages account from
+//!   their own handle since the last check (nothing from any other
+//!   conversation, nothing this Mac sent), which texts it sent, and which
+//!   START jobs it began;
+//! - it gets back the texts to send and the jobs the person said START to.
+//!
+//! Texting is switched on in FeedHQ. Until it is, nothing in Messages is
+//! read and nothing is sent; Billable only asks again now and then. Reading
+//! Messages needs Full Disk Access; sending asks once to control Messages.
+//! START jobs run in the engine like any chat, with the unmodified `claude`
+//! or `codex`, because the person asked for them by text.
+
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Starts a job the person texted START to: its chat id, or why it couldn't.
+pub trait TextEngine: Send + Sync + 'static {
+    fn start_job(&self, title: &str, prompt: &str) -> Result<String, String>;
+}
+
+/// Where texts come from and go: Messages on this Mac (or a fake in tests).
+pub trait Messages: Send + 'static {
+    /// Texts from `handle` after row `after`, and the newest row id now.
+    /// `after` None: nothing is read, only the newest row id is found, so
+    /// switching texting on never sends old texts.
+    fn read(&mut self, handle: &str, after: Option<i64>) -> Result<(Vec<Inbound>, i64), String>;
+    fn send(&mut self, handle: &str, body: &str) -> Result<(), String>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inbound {
+    pub row: i64,
+    pub body: String,
+}
+
+/// What the Settings line shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextStatus {
+    /// FeedHQ has texting on.
+    pub enabled: bool,
+    pub handle: Option<String>,
+    /// Why texts can't be read or sent right now, in words.
+    pub problem: Option<String>,
+    /// FeedHQ refused the token: the link stopped.
+    pub refused: bool,
+}
+
+/// Kept between launches so a text is read once.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct Saved {
+    handle: Option<String>,
+    after: Option<i64>,
+}
+
+const DEFAULT_POLL: u64 = 15;
+/// While texting is off in FeedHQ, ask now and then whether it's on.
+const OFF_POLL: u64 = 60;
+pub const FULL_DISK: &str = "Billable can't read Messages. Turn on Full Disk Access for Billable in System Settings, Privacy & Security.";
+
+pub struct TextLink {
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<TextStatus>>,
+}
+
+impl TextLink {
+    pub fn start(engine: Arc<dyn TextEngine>, origin: &str, token: &str, state_file: PathBuf) -> TextLink {
+        Self::start_with(engine, Box::new(MacMessages::new()), origin, token, state_file, device_name())
+    }
+
+    pub fn start_with(engine: Arc<dyn TextEngine>, messages: Box<dyn Messages>, origin: &str, token: &str, state_file: PathBuf, device: Option<String>) -> TextLink {
+        let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(TextStatus::default()));
+        let mut run = Run {
+            engine,
+            messages,
+            origin: origin.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+            state_file,
+            device,
+            stop: stop.clone(),
+            status: status.clone(),
+        };
+        std::thread::Builder::new().name("billable-texting".into()).spawn(move || run.go()).ok();
+        TextLink { stop, status }
+    }
+
+    pub fn status(&self) -> TextStatus {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for TextLink {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Run {
+    engine: Arc<dyn TextEngine>,
+    messages: Box<dyn Messages>,
+    origin: String,
+    token: String,
+    state_file: PathBuf,
+    device: Option<String>,
+    stop: Arc<AtomicBool>,
+    status: Arc<Mutex<TextStatus>>,
+}
+
+impl Run {
+    fn go(&mut self) {
+        let http: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .user_agent(format!("Billable/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        let mut saved = load(&self.state_file);
+        let mut enabled = false;
+        let mut sent_report: Vec<Value> = Vec::new();
+        let mut started_report: Vec<Value> = Vec::new();
+        // Outbound ids already sent (or tried): FeedHQ may hand one out again before it hears.
+        let mut done_out: HashSet<String> = HashSet::new();
+        let mut done_starts: HashSet<String> = HashSet::new();
+        let mut failures = 0u32;
+        let mut last_problem: Option<String> = None;
+        while !self.stop.load(Ordering::SeqCst) {
+            // Read only while texting is on and its handle is known.
+            let mut inbound: Vec<Inbound> = Vec::new();
+            let mut newest = saved.after;
+            let mut problem = None;
+            if let (true, Some(handle)) = (enabled, saved.handle.clone()) {
+                match self.messages.read(&handle, saved.after) {
+                    Ok((got, top)) => {
+                        inbound = got;
+                        newest = Some(top.max(saved.after.unwrap_or(0)));
+                    }
+                    Err(e) => problem = Some(e),
+                }
+            }
+            let body = json!({
+                "device": self.device,
+                "handle": saved.handle,
+                "inbound": inbound.iter().map(|m| json!({ "externalId": m.row.to_string(), "body": clip(&m.body, 4000) })).collect::<Vec<_>>(),
+                "sent": sent_report,
+                "started": started_report,
+                // Why texts can't be read or sent here (FeedHQ may show it).
+                "problem": problem.as_ref().or(last_problem.as_ref()),
+            });
+            let res = http
+                .post(format!("{}/api/bots/texts", self.origin))
+                .header("Authorization", format!("Bearer {}", self.token))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .send(body.to_string().as_bytes());
+            let outcome = res.map_err(|e| e.to_string()).map(|mut r| (r.status().as_u16(), r.body_mut().read_to_string().unwrap_or_default()));
+            let reply = match outcome {
+                Ok((200, text)) => serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
+                Ok((401, _)) => {
+                    self.set(|s| s.refused = true);
+                    self.stop.store(true, Ordering::SeqCst);
+                    return;
+                }
+                _ => {
+                    failures += 1;
+                    self.set(|s| s.problem = problem.clone());
+                    self.nap(Duration::from_secs((5 * 2u64.pow(failures.min(6))).min(300)));
+                    continue;
+                }
+            };
+            failures = 0;
+            // FeedHQ has what was sent: start over.
+            sent_report.clear();
+            started_report.clear();
+            if newest != saved.after {
+                saved.after = newest;
+                save(&self.state_file, &saved);
+            }
+
+            enabled = reply.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let handle = reply.get("handle").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()).map(str::to_string);
+            if handle.is_some() && handle != saved.handle {
+                saved.handle = handle;
+                // A new handle starts from now.
+                saved.after = None;
+                save(&self.state_file, &saved);
+            }
+            if enabled && saved.after.is_none() {
+                if let Some(h) = saved.handle.clone() {
+                    match self.messages.read(&h, None) {
+                        Ok((_, top)) => {
+                            saved.after = Some(top);
+                            save(&self.state_file, &saved);
+                        }
+                        Err(e) => problem = Some(e),
+                    }
+                }
+            }
+
+            for out in reply.get("outbound").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let (Some(id), Some(text)) = (out.get("id").and_then(Value::as_str), out.get("body").and_then(Value::as_str)) else { continue };
+                if !done_out.insert(id.to_string()) {
+                    continue;
+                }
+                let result = match (&saved.handle, enabled) {
+                    (Some(h), true) => self.messages.send(h, text),
+                    _ => Err("Texting is off.".to_string()),
+                };
+                if let Err(e) = &result {
+                    problem = Some(e.clone());
+                }
+                sent_report.push(json!({ "id": id, "ok": result.is_ok(), "error": result.err().map(|e| clip(&e, 500)) }));
+            }
+            for job in reply.get("starts").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let Some(id) = job.get("messageId").and_then(Value::as_str) else { continue };
+                if !done_starts.insert(id.to_string()) {
+                    continue;
+                }
+                let title = job.get("title").and_then(Value::as_str).unwrap_or("");
+                let prompt = job.get("prompt").and_then(Value::as_str).unwrap_or(title);
+                match self.engine.start_job(title, prompt) {
+                    Ok(chat) => started_report.push(json!({ "messageId": id, "jobRef": chat })),
+                    Err(e) => problem = Some(e),
+                }
+            }
+            last_problem = if enabled { problem.clone() } else { None };
+            let handle_now = saved.handle.clone();
+            self.set(|s| {
+                s.enabled = enabled;
+                s.handle = handle_now.clone();
+                s.problem = if enabled { problem.clone() } else { None };
+            });
+            // Report what was just sent straight away; otherwise wait.
+            let wait = if !sent_report.is_empty() || !started_report.is_empty() {
+                1
+            } else if enabled {
+                reply.get("nextPollSeconds").and_then(Value::as_u64).unwrap_or(DEFAULT_POLL).clamp(5, 300)
+            } else {
+                OFF_POLL
+            };
+            self.nap(Duration::from_secs(wait));
+        }
+    }
+
+    fn set(&self, f: impl FnOnce(&mut TextStatus)) {
+        if let Ok(mut s) = self.status.lock() {
+            f(&mut s);
+        }
+    }
+
+    fn nap(&self, d: Duration) {
+        let step = Duration::from_millis(100);
+        let mut left = d;
+        while !self.stop.load(Ordering::SeqCst) && !left.is_zero() {
+            let s = left.min(step);
+            std::thread::sleep(s);
+            left -= s;
+        }
+    }
+}
+
+fn load(path: &Path) -> Saved {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save(path: &Path, saved: &Saved) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, serde_json::to_string(saved).unwrap_or_default());
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn device_name() -> Option<String> {
+    let out = Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output().ok()?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !name.is_empty()).then(|| clip(&name, 120))
+}
+
+/// A handle as Messages stores it, made comparable: an email in lower case,
+/// a phone number as its last ten digits.
+pub fn handle_key(handle: &str) -> String {
+    let h = handle.trim();
+    if h.contains('@') {
+        return h.to_lowercase();
+    }
+    let digits: String = h.chars().filter(char::is_ascii_digit).collect();
+    digits[digits.len().saturating_sub(10)..].to_string()
+}
+
+/// The text of a message whose `text` column is empty: newer macOS keeps it
+/// only in `attributedBody`, an archived NSAttributedString. The string
+/// follows "NSString", a few marker bytes, and its length.
+pub fn attributed_text(blob: &[u8]) -> Option<String> {
+    let at = blob.windows(8).position(|w| w == b"NSString")? + 8;
+    let rest = blob.get(at..)?;
+    // Skip the class markers up to the '+' that starts the string.
+    let plus = rest.iter().take(12).position(|b| *b == b'+')?;
+    let rest = rest.get(plus + 1..)?;
+    let (len, start) = match *rest.first()? {
+        0x81 => (u16::from_le_bytes([*rest.get(1)?, *rest.get(2)?]) as usize, 3),
+        0x82 => (u32::from_le_bytes([*rest.get(1)?, *rest.get(2)?, *rest.get(3)?, *rest.get(4)?]) as usize, 5),
+        n => (n as usize, 1),
+    };
+    let bytes = rest.get(start..start + len)?;
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Messages' own database on this Mac, read only, and AppleScript to send.
+pub struct MacMessages {
+    db: PathBuf,
+}
+
+impl MacMessages {
+    pub fn new() -> MacMessages {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        MacMessages { db: home.join("Library/Messages/chat.db") }
+    }
+
+    pub fn at(db: PathBuf) -> MacMessages {
+        MacMessages { db }
+    }
+}
+
+impl Default for MacMessages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Messages for MacMessages {
+    fn read(&mut self, handle: &str, after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
+        read_chat_db(&self.db, handle, after)
+    }
+
+    fn send(&mut self, handle: &str, body: &str) -> Result<(), String> {
+        // The text and handle go in as arguments, never into the script.
+        let script = [
+            "on run argv",
+            "tell application \"Messages\"",
+            "set svc to 1st account whose service type = iMessage",
+            "send (item 1 of argv) to participant (item 2 of argv) of svc",
+            "end tell",
+            "end run",
+        ];
+        let mut cmd = Command::new("/usr/bin/osascript");
+        for line in script {
+            cmd.arg("-e").arg(line);
+        }
+        let out = cmd.arg(body).arg(handle).output().map_err(|e| format!("Couldn't run Messages: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(if err.contains("-1743") || err.contains("Not authorized") {
+            "Billable isn't allowed to control Messages. Allow it in System Settings, Privacy & Security, Automation.".into()
+        } else {
+            format!("Messages couldn't send it: {}", clip(err.trim(), 300))
+        })
+    }
+}
+
+pub fn read_chat_db(db: &Path, handle: &str, after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
+    use rusqlite::{Connection, OpenFlags};
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_| FULL_DISK.to_string())?;
+    let top: i64 = conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).map_err(|e| {
+        let e = e.to_string();
+        if e.contains("authorization") || e.contains("unable to open") || e.contains("not authorized") {
+            FULL_DISK.to_string()
+        } else {
+            format!("Billable couldn't read Messages: {e}")
+        }
+    })?;
+    let Some(after) = after else { return Ok((Vec::new(), top)) };
+    let want = handle_key(handle);
+    // Only one-to-one texts the person sent (not this Mac's own, not groups).
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.ROWID, m.text, m.attributedBody, h.id FROM message m JOIN handle h ON h.ROWID = m.handle_id \
+             WHERE m.ROWID > ?1 AND m.is_from_me = 0 AND (m.cache_roomnames IS NULL OR m.cache_roomnames = '') \
+             ORDER BY m.ROWID LIMIT 200",
+        )
+        .map_err(|e| format!("Billable couldn't read Messages: {e}"))?;
+    let rows = stmt
+        .query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<Vec<u8>>>(2)?, r.get::<_, String>(3)?)))
+        .map_err(|e| format!("Billable couldn't read Messages: {e}"))?;
+    let mut out = Vec::new();
+    let mut last = after;
+    let mut read = 0;
+    for row in rows.flatten() {
+        let (id, text, blob, from) = row;
+        read += 1;
+        last = last.max(id);
+        if handle_key(&from) != want || want.is_empty() {
+            continue;
+        }
+        let body = text.filter(|t| !t.trim().is_empty()).or_else(|| blob.as_deref().and_then(attributed_text)).unwrap_or_default();
+        let body = body.replace('\u{fffc}', "").trim().to_string();
+        if !body.is_empty() {
+            out.push(Inbound { row: id, body });
+        }
+    }
+    // With 200 rows read, the next check carries on from the last one.
+    let newest = if read == 200 { last } else { top };
+    Ok((out, newest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{read_request, write_response};
+    use std::{io::BufReader, net::TcpListener, time::Instant};
+
+    #[test]
+    fn handles_compare_by_number_or_email() {
+        assert_eq!(handle_key("+1 (555) 123-4567"), "5551234567");
+        assert_eq!(handle_key("+15551234567"), handle_key("555.123.4567"));
+        assert_eq!(handle_key(" Todd@Example.com "), "todd@example.com");
+    }
+
+    #[test]
+    fn reads_attributed_bodies() {
+        let mut blob = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+".to_vec();
+        blob.push(3);
+        blob.extend_from_slice(b"YES\x86\x84");
+        assert_eq!(attributed_text(&blob).as_deref(), Some("YES"));
+        let long = "a".repeat(300);
+        let mut blob = b"xxNSString\x01\x94\x84\x01+\x81".to_vec();
+        blob.extend_from_slice(&(300u16).to_le_bytes());
+        blob.extend_from_slice(long.as_bytes());
+        assert_eq!(attributed_text(&blob), Some(long));
+        assert_eq!(attributed_text(b"nothing here"), None);
+    }
+
+    fn chat_db(dir: &Path) -> PathBuf {
+        let path = dir.join("chat.db");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+             CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB, handle_id INTEGER, is_from_me INTEGER, cache_roomnames TEXT);
+             INSERT INTO handle VALUES (1, '+15551234567'), (2, '+15559999999');
+             INSERT INTO message VALUES (1, 'old one', NULL, 1, 0, NULL);",
+        )
+        .unwrap();
+        path
+    }
+
+    fn add(db: &Path, sql: &str) {
+        rusqlite::Connection::open(db).unwrap().execute_batch(sql).unwrap();
+    }
+
+    #[test]
+    fn reads_only_the_persons_new_texts() {
+        let dir = std::env::temp_dir().join(format!("billable-texting-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = chat_db(&dir);
+        // First look: nothing read, only where Messages is now.
+        assert_eq!(read_chat_db(&db, "555-123-4567", None).unwrap(), (vec![], 1));
+        add(
+            &db,
+            "INSERT INTO message VALUES (2, 'YES', NULL, 1, 0, NULL);
+             INSERT INTO message VALUES (3, 'from someone else', NULL, 2, 0, NULL);
+             INSERT INTO message VALUES (4, 'sent by this Mac', NULL, 1, 1, NULL);
+             INSERT INTO message VALUES (5, 'in a group', NULL, 1, 0, 'chat123');
+             INSERT INTO message VALUES (6, '  START  ', NULL, 1, 0, '');",
+        );
+        let (got, top) = read_chat_db(&db, "+1 555 123 4567", Some(1)).unwrap();
+        assert_eq!(got, vec![Inbound { row: 2, body: "YES".into() }, Inbound { row: 6, body: "START".into() }]);
+        assert_eq!(top, 6);
+        assert!(read_chat_db(&db, "+15551234567", Some(6)).unwrap().0.is_empty());
+        assert_eq!(read_chat_db(&dir.join("missing/chat.db"), "x", None).unwrap_err(), FULL_DISK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FakeMessages {
+        inbox: Arc<Mutex<Vec<Inbound>>>,
+        sent: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl Messages for FakeMessages {
+        fn read(&mut self, _handle: &str, after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
+            let inbox = self.inbox.lock().unwrap();
+            let top = inbox.iter().map(|m| m.row).max().unwrap_or(0);
+            Ok(match after {
+                None => (vec![], top),
+                Some(a) => (inbox.iter().filter(|m| m.row > a).cloned().collect(), top),
+            })
+        }
+        fn send(&mut self, handle: &str, body: &str) -> Result<(), String> {
+            self.sent.lock().unwrap().push((handle.into(), body.into()));
+            Ok(())
+        }
+    }
+
+    struct FakeEngine(Mutex<Vec<(String, String)>>);
+    impl TextEngine for FakeEngine {
+        fn start_job(&self, title: &str, prompt: &str) -> Result<String, String> {
+            self.0.lock().unwrap().push((title.into(), prompt.into()));
+            Ok("t_job".into())
+        }
+    }
+
+    #[test]
+    fn checks_in_sends_starts_and_stops_on_401() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into() }]));
+        let (b, ib) = (bodies.clone(), inbox.clone());
+        std::thread::spawn(move || {
+            for (n, s) in l.incoming().enumerate() {
+                let s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                let Ok(Some(req)) = read_request(&mut r) else { continue };
+                assert_eq!(req.path, "/api/bots/texts");
+                assert_eq!(req.header("authorization"), Some("Bearer bhq_test"));
+                b.lock().unwrap().push(serde_json::from_slice(&req.body).unwrap());
+                let reply = match n {
+                    0 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[],"starts":[],"nextPollSeconds":5}),
+                    1 => {
+                        // The person texts after texting was switched on.
+                        ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into() });
+                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build."}],"nextPollSeconds":5})
+                    }
+                    2 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[],"nextPollSeconds":5}),
+                    _ => {
+                        write_response(&mut w, 401, &[], b"{}", false).unwrap();
+                        continue;
+                    }
+                };
+                write_response(&mut w, 200, &[("Content-Type", "application/json")], reply.to_string().as_bytes(), false).unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("billable-texting-run-{}", std::process::id()));
+        let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let engine = Arc::new(FakeEngine(Mutex::default()));
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
+        let began = Instant::now();
+        while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(link.status().refused);
+        let bodies = bodies.lock().unwrap();
+        // First check-in knows nothing yet; the old text is never sent.
+        assert_eq!(bodies[0]["inbound"], json!([]));
+        assert_eq!(bodies[0]["device"], "Mac");
+        // The second carries nothing (texting just came on); the third has the new text and the reports.
+        assert_eq!(bodies[1]["inbound"], json!([]));
+        assert_eq!(bodies[2]["inbound"], json!([{"externalId":"11","body":"YES"}]));
+        assert_eq!(bodies[2]["sent"], json!([{"id":"00000000-0000-0000-0000-000000000001","ok":true,"error":null}]));
+        assert_eq!(bodies[2]["started"], json!([{"messageId":"00000000-0000-0000-0000-0000000000aa","jobRef":"t_job"}]));
+        assert_eq!(bodies[2]["handle"], "+15551234567");
+        // Handed out again before FeedHQ heard: not sent twice.
+        assert_eq!(*sent.lock().unwrap(), vec![("+15551234567".to_string(), "Reply Desk: Posted 2 replies.".to_string())]);
+        assert_eq!(bodies[3]["inbound"], json!([]));
+        assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

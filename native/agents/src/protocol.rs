@@ -649,7 +649,7 @@ pub struct ThreadsDeleteParams {
     pub thread_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadUpdateParams {
     pub thread_id: String,

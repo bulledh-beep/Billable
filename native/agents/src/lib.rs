@@ -23,6 +23,7 @@ pub mod remote;
 pub mod secrets;
 pub mod servers;
 pub mod store;
+pub mod texting;
 pub mod tools;
 pub mod util;
 
