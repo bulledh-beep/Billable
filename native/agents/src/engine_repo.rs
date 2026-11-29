@@ -192,7 +192,14 @@ impl State {
             "thread.setBrowser" => {
                 let on = p.get("on").and_then(Value::as_bool).unwrap_or(false);
                 self.set_browser(&thread, on);
-                return self.reply(&to, Ok(json!({ "browser": on })));
+                self.reply(&to, Ok(json!({ "browser": on })));
+                // Claude Code only learns its tools when it starts, so a turn
+                // already running without Chrome stops and carries on with it.
+                if on && self.turns.contains_key(&thread) && self.running_without_chrome(&thread) {
+                    let _ = self.turn_stop(&thread);
+                    self.resume.insert(thread.clone(), crate::live::chrome_now_on());
+                }
+                return;
             }
             "thread.rewind" => {
                 let result = self.rewind(&thread, &text_param(p, "turnId").unwrap_or_default());

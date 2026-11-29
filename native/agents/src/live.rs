@@ -199,6 +199,11 @@ pub fn handed_back(note: Option<&str>) -> String {
     format!("I took over the browser for a moment and handed it back.{said} Look at the page again (it has probably changed), then carry on with what you were doing.")
 }
 
+/// Said to a chat whose Chrome was switched on while it was working.
+pub fn chrome_now_on() -> String {
+    "Chrome is on for this chat now, so the Claude in Chrome tools and hand_browser_to_person are there. Carry on with what I asked.".into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

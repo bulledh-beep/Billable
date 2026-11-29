@@ -2860,6 +2860,11 @@ impl State {
     }
 
     /// The person took control: the chat stops so it doesn't fight them for the mouse.
+    /// A Claude Code session for this chat that started without Chrome.
+    pub(super) fn running_without_chrome(&self, thread: &str) -> bool {
+        self.claude.get(thread).is_some_and(|r| !r.session.launch.chrome)
+    }
+
     fn browser_taken(&mut self, thread: &str) {
         self.held.insert(thread.to_string());
         if self.turns.contains_key(thread) {
