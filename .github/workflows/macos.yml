@@ -265,7 +265,9 @@ jobs:
     name: Publish the release
     # A v* tag, or Run workflow on main (the tag is then made from the version).
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-    needs: [tests, universal, intel, intel-install]
+    # The Intel jobs still run and report, but a release doesn't wait for
+    # the slower Intel runners.
+    needs: [tests, universal]
     runs-on: ubuntu-latest
     permissions:
       contents: write
