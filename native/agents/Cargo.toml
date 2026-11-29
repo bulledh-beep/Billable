@@ -21,3 +21,9 @@ getrandom = "0.3"
 toml = "0.8"
 # Splitting a command line the person typed for a new MCP server
 shlex = "2"
+# Saved logins for errands (vault.rs): sealed to this Mac's P-256 key in the
+# browser, kept under AES-256-GCM at rest
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "std"] }
+hkdf = "0.12"
+aes-gcm = "0.10"
+zeroize = "1"

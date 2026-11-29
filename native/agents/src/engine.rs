@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 mod repo;
 
 use crate::{
-    attachments, claude, codex, commands, computer,
+    attachments, claude, codex, commands, computer, vault,
     discovery::{self, Binaries},
     driver::DriverEvent,
     guard, handoff,
@@ -69,7 +69,7 @@ pub enum PickKind {
 pub type FolderPicker = Arc<dyn Fn(PickKind, FolderAnswer) + Send + Sync>;
 
 /// The `features` this engine adds to protocol v1.
-pub const FEATURES: &[&str] = &["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer", "limits", "schedule", "code", "browser"];
+pub const FEATURES: &[&str] = &["folders", "orchestrator", "bulk-delete", "coordinator", "decisions", "memory", "lookups", "review", "tools", "computer", "attachments", "modes", "steer", "limits", "schedule", "code", "browser", "vault"];
 /// At most this many chats per threads.delete.
 const MAX_BULK_DELETE: usize = 200;
 
@@ -1251,6 +1251,7 @@ impl State {
             changes: None,
         };
         fill(&mut item);
+        scrub_item(&mut item);
         if let Err(e) = self.store.insert_item(&item) {
             eprintln!("[agents] saving an item: {e:#}");
         }
@@ -1263,10 +1264,12 @@ impl State {
     }
 
     fn update_item(&self, item: &Item) {
-        if let Err(e) = self.store.save_item(item) {
+        let mut item = item.clone();
+        scrub_item(&mut item);
+        if let Err(e) = self.store.save_item(&item) {
             eprintln!("[agents] saving an item: {e:#}");
         }
-        self.emit(Event::ItemUpdated { item: item.clone() });
+        self.emit(Event::ItemUpdated { item });
     }
 
     // ---------- Turns ----------
@@ -1922,6 +1925,8 @@ impl State {
             return;
         };
         if let Some(item) = t.live.get_mut(&id) {
+            let mut text = text;
+            vault::scrub(thread, &mut text);
             item.text.get_or_insert_with(String::new).push_str(&text);
             self.emit(Event::ItemDelta { thread_id: thread.to_string(), item_id: id, delta: text });
         }
@@ -2337,6 +2342,10 @@ impl State {
                 let mut tools = orchestrator::tools(seat, &models, t.project_id.is_some());
                 if let Value::Array(list) = &mut tools {
                     list.extend(computer::tools());
+                    // Saved logins: only chats with Chrome on.
+                    if self.browser_on(&t.id) {
+                        list.extend(vault::tools());
+                    }
                 }
                 let _ = reply.send(Ok(tools));
                 return;
@@ -2345,6 +2354,9 @@ impl State {
         };
         if name.starts_with(computer::PREFIX) {
             return self.computer_call(&t, &name, args, reply);
+        }
+        if name.starts_with(vault::PREFIX) {
+            return self.vault_call(&t, args, reply);
         }
         let coordinator = |r: Result<Value, String>| {
             if seat == Seat::Coordinator {
@@ -2674,6 +2686,34 @@ impl State {
         self.computer_cards.insert(item.id.clone(), (t.id.clone(), grant.clone()));
         self.asks.push(Ask { thread: t.id.clone(), item: item.id, until: Instant::now() + Duration::from_secs(orchestrator::ASK_WAIT_SECS), reply, computer: Some((name.to_string(), args, grant)) });
         self.set_status(&t.id);
+    }
+
+    /// `vault_sign_in` (vault.rs): a saved login typed into Chrome by
+    /// Billable, never shown to the agent. Only while the chat's turn runs,
+    /// only with Chrome on, and not while another chat holds the screen.
+    fn vault_call(&mut self, t: &Thread, args: Value, reply: Sender<Result<Value, String>>) {
+        let refuse = |m: &str| {
+            let _ = reply.send(Err(m.to_string()));
+        };
+        if !self.turns.contains_key(&t.id) {
+            return refuse("Use saved logins while you're answering the person's message.");
+        }
+        if !self.browser_on(&t.id) {
+            return refuse("Saved logins are only for chats with Chrome on.");
+        }
+        let Some(v) = vault::current() else {
+            return refuse("Saved logins aren't set up on this Mac. Report that you need a login, then stop.");
+        };
+        if let Some(holder) = self.screen_holder.as_deref().filter(|h| *h != t.id && self.turns.contains_key(*h)) {
+            let other = self.store.thread(holder).ok().flatten().map(|o| o.title).filter(|s| !s.is_empty()).unwrap_or_else(|| "Another chat".into());
+            return refuse(&format!("{other} is using the screen right now. Try again when it's finished."));
+        }
+        self.screen_holder = Some(t.id.clone());
+        let (thread, chat) = (t.id.clone(), t.title.clone());
+        std::thread::spawn(move || {
+            let result = vault::sign_in(&v, &vault::ChromeFiller, &thread, &chat, &args).map(|line| json!({ orchestrator::CONTENT: [{"type": "text", "text": line}] }));
+            let _ = reply.send(result);
+        });
     }
 
     /// Do it, off the engine thread (a screenshot takes a moment).
@@ -3128,5 +3168,17 @@ mod tests {
         assert!(looks_signed_out("Invalid API key · Please run /login"));
         assert!(looks_signed_out("Not logged in. Run codex login."));
         assert!(!looks_signed_out("The file wasn't found."));
+    }
+}
+
+/// A saved login's value never stays in a chat (vault.rs): its text and its
+/// tool output are scrubbed before they're saved or shown.
+fn scrub_item(item: &mut Item) {
+    let thread = item.thread_id.clone();
+    if let Some(text) = item.text.as_mut() {
+        vault::scrub(&thread, text);
+    }
+    if let Some(output) = item.tool.as_mut().and_then(|t| t.output.as_mut()) {
+        vault::scrub(&thread, output);
     }
 }

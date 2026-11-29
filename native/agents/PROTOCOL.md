@@ -503,6 +503,32 @@ Edit steps (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`, Codex's `apply_patch`)
 
 `thread.setBrowser { threadId, on }` → `{ browser }`. A Claude chat with it on starts Claude Code with `--chrome` (Claude in Chrome: the person's own Chrome and its extension; its tools ask as usual). `thread.get` adds `browser`. Codex has no browser.
 
+## Vault (Mac engine, `features` "vault")
+
+Saved logins for errands (`native/agents/src/vault.rs`; FeedHQ `docs/vault.md`).
+
+- The person adds a login in FeedHQ, Settings → Logins. Their browser seals
+  `{"u": username, "p": password}` to this Mac's P-256 public key: a one-time
+  ECDH key, HKDF-SHA256 (salt = its public key ‖ the Mac's, info
+  `feedhq-vault-v1 <loginId>`), AES-256-GCM with the login id as AAD. FeedHQ
+  keeps only that blob, and only until the Mac has it.
+- About every minute, `POST /api/vault/mac` (Bearer bhq_):
+  `{device, publicKey, have: [ids], bad: [ids], uses: [Use]}` →
+  `{serverKey, add: [{id, label, sites, sealed}], keep: [ids]}`. The Mac
+  makes its key pair once it has `serverKey`, keeps logins in `keep`, and
+  drops the rest.
+- At rest (`vault.json`, 0600): the blobs as sealed, and the Mac's private
+  key under AES-256-GCM keyed by HKDF(local half in the sign-ins file ‖
+  `serverKey`). `serverKey` is never written to disk.
+- `vault_sign_in {field: "username"|"password"|"both", login?}` on the
+  `billable` server, listed only for chats with Chrome on. Billable checks
+  Chrome's front tab is https and on one of the login's sites (or under one),
+  that the focused box is a text box (username) or `AXSecureTextField`
+  (password), then types the value. The answer never holds it.
+- Every use (`filled`, `refused`, `seen`) is sent in `uses`. A filled value
+  that shows up in that chat's text or tool output is replaced with
+  `[saved login removed]` before it's saved or shown, and reported `seen`.
+
 ## Handoff when switching agents mid-chat
 
 (Rules adapted from T3 Code's portable handoffs, MIT, © T3 Tools Inc.)

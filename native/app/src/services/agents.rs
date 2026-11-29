@@ -35,6 +35,7 @@ use std::{
 
 use billable_agents::{util::origin_of, Engine, EngineConfig, FolderAnswer, PickKind, RemoteLink, RemoteState, SecretStore, KEYCHAIN_SERVICE};
 use billable_agents::texting::TextLink;
+use billable_agents::vault::{self, Vault, VaultLink};
 use gpui::{App, AsyncApp, PathPromptOptions};
 
 use crate::shell::content_hq;
@@ -95,6 +96,8 @@ struct Bridge {
     remote: Option<(u64, RemoteLink)>,
     /// Texting FeedHQ through Messages (bots), on the same connection.
     texting: Option<(u64, TextLink)>,
+    /// Saved logins for errands (vault.rs), on the same connection.
+    vault: Option<(u64, VaultLink)>,
     /// A connection whose token FeedHQ refused: not tried again.
     refused_gen: Option<u64>,
     last_remote_check: Option<Instant>,
@@ -293,6 +296,12 @@ fn remote_tick(cx: &mut App) {
                 link.stop();
             }
         }
+        if b.vault.as_ref().is_some_and(|(g, _)| *g != gen || creds.is_none()) {
+            if let Some((_, link)) = b.vault.take() {
+                link.stop();
+            }
+            vault::install(None);
+        }
         let stale = b.remote.as_ref().is_some_and(|(g, link)| *g != gen || creds.is_none() || link.state() != RemoteState::Running);
         if stale {
             if let Some((g, link)) = b.remote.take() {
@@ -312,6 +321,14 @@ fn remote_tick(cx: &mut App) {
         let state = billable_core::profiles::user_data_dir().join("texting.json");
         let texting = TextLink::start(Arc::new(engine.clone()), &origin, &token, state);
         with(|b| b.texting = Some((gen, texting)));
+    }
+    if with(|b| b.vault.is_none()) {
+        let data = billable_core::profiles::user_data_dir();
+        let secrets: Arc<dyn SecretStore> = Arc::new(KeychainSecrets { folder: data.clone() });
+        let v = Arc::new(Vault::new(data.join("vault.json"), secrets, &origin));
+        vault::install(Some(v.clone()));
+        let link = VaultLink::start(v, &origin, &token, None);
+        with(|b| b.vault = Some((gen, link)));
     }
     let link = RemoteLink::start(Arc::new(engine), &origin, &token);
     with(|b| b.remote = Some((gen, link)));
@@ -338,6 +355,9 @@ pub fn start(cx: &mut App) {
 /// Stop the remote link and every agent process (at quit).
 fn shutdown() {
     let (engine, remote, texting) = with(|b| (b.engine.take(), b.remote.take(), b.texting.take()));
+    if let Some((_, link)) = with(|b| b.vault.take()) {
+        link.stop();
+    }
     if let Some((_, link)) = texting {
         link.stop();
     }
