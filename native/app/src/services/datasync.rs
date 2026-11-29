@@ -458,6 +458,7 @@ fn upload(cx: &mut App, origin: String, token: String, base: u32) {
                 }
                 Ok(Upload::Failed(e)) => save_failed(cx, e),
                 Err(e) => save_failed(cx, e.to_string()),
+            };
             with(|r| {
                 r.busy = false;
                 r.next_check_at = now_ms() + next;

@@ -88,7 +88,7 @@ pub fn start(cx: &mut App) {
         loop {
             cx.background_executor().timer(wait).await;
             wait = EVERY;
-            if !cx.update(enabled) {
+            if !cx.update(|cx| enabled(cx)) {
                 continue;
             }
             let check = cx.update(|cx| updater::check(true, cx));
@@ -104,7 +104,7 @@ pub fn start(cx: &mut App) {
                 continue;
             }
             // The switch could have gone off while we looked.
-            if !cx.update(enabled) {
+            if !cx.update(|cx| enabled(cx)) {
                 continue;
             }
             eprintln!("[billable] installing {} by itself", status.latest_version.as_deref().unwrap_or("?"));
