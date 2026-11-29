@@ -46,7 +46,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Billable uses the microphone so you can dictate in FeedHQ.</string>
-  <key>NSAppleEventsUsageDescription</key><string>Billable sends your FeedHQ texts through Messages.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Billable sends your FeedHQ texts and tapbacks through Messages.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Billable turns your speech into text when you dictate in FeedHQ.</string>
   <key>CFBundleURLTypes</key>
   <array><dict>

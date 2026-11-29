@@ -1252,6 +1252,8 @@ impl SettingsPage {
                 if let Some(problem) = texting.problem.clone().filter(|p| !p.is_empty()) {
                     let pane = if problem == billable_agents::texting::FULL_DISK {
                         Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                    } else if problem == billable_agents::texting::ACCESSIBILITY {
+                        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
                     } else if problem.contains("Automation") {
                         Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")
                     } else {

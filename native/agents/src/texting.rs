@@ -8,6 +8,12 @@
 //!   START jobs it began;
 //! - it gets back the texts to send and the jobs the person said START to.
 //!
+//! Between check-ins Messages is looked at about every second, and a new
+//! text is passed on at once; FeedHQ holds that check-in open until its
+//! answer is ready, so the reply comes back in the same request. FeedHQ can
+//! also ask for a tapback on one of the person's texts, which Billable adds
+//! through Messages itself (System Events, with Accessibility) or skips.
+//!
 //! Texting is switched on in FeedHQ. Until it is, nothing in Messages is
 //! read and nothing is sent; Billable only asks again now and then. Reading
 //! Messages needs Full Disk Access; sending asks once to control Messages.
@@ -41,12 +47,43 @@ pub trait Messages: Send + 'static {
     /// so switching texting on never sends old texts.
     fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String>;
     fn send(&mut self, handle: &str, body: &str) -> Result<(), String>;
+    /// Put a real tapback (`love`, `like`, `dislike`, `laugh`, `emphasize`
+    /// or `question`) on the text at row `row`.
+    fn tapback(&mut self, _row: i64, _kind: &str) -> Result<(), Tapback> {
+        Err(Tapback::Unavailable)
+    }
+}
+
+/// Why a tapback wasn't added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tapback {
+    /// Billable isn't allowed to use Accessibility.
+    NeedsAccessibility,
+    /// Anything else: not the newest text any more, Messages didn't take it.
+    Unavailable,
+}
+
+pub const ACCESSIBILITY: &str = "Billable can't add tapbacks. Turn on Accessibility for Billable in System Settings, Privacy & Security.";
+
+/// The number key for a tapback in Messages' Cmd-T picker.
+pub fn tapback_key(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "love" => "1",
+        "like" => "2",
+        "dislike" => "3",
+        "laugh" => "4",
+        "emphasize" => "5",
+        "question" => "6",
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inbound {
     pub row: i64,
     pub body: String,
+    /// The sender's handle as Messages has it ("" when unknown).
+    pub from: String,
 }
 
 /// What the Settings line shows.
@@ -75,6 +112,10 @@ struct Saved {
     /// Every way the person's texts can arrive (FeedHQ's `handles`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     handles: Vec<String>,
+    /// Other people FeedHQ lets text in (`guests`: each handle and its
+    /// spellings).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guests: Vec<String>,
     after: Option<i64>,
     /// "This Mac handles texting" is off: never take texting on this Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -82,6 +123,8 @@ struct Saved {
 }
 
 const DEFAULT_POLL: u64 = 15;
+/// How often Messages is looked at between check-ins.
+const WATCH: Duration = Duration::from_secs(1);
 /// While texting is off in FeedHQ, ask now and then whether it's on.
 const OFF_POLL: u64 = 60;
 pub const FULL_DISK: &str = "Billable can't read Messages. Turn on Full Disk Access for Billable in System Settings, Privacy & Security.";
@@ -175,6 +218,9 @@ impl Run {
         // Outbound ids already sent (or tried): FeedHQ may hand one out again before it hears.
         let mut done_out: HashSet<String> = HashSet::new();
         let mut done_starts: HashSet<String> = HashSet::new();
+        let mut done_taps: HashSet<String> = HashSet::new();
+        // How the last tapback went, told to FeedHQ ("ok", "needs_accessibility", "unavailable").
+        let mut tapbacks: Option<&'static str> = None;
         let mut failures = 0u32;
         let mut last_problem: Option<String> = None;
         // Claim texting once, at the first check-in after the switch went on.
@@ -204,7 +250,13 @@ impl Run {
                 }
             }
             let mut body = json!({
-                "inbound": inbound.iter().map(|m| json!({ "externalId": m.row.to_string(), "body": clip(&m.body, 4000) })).collect::<Vec<_>>(),
+                "inbound": inbound.iter().map(|m| {
+                    let mut item = json!({ "externalId": m.row.to_string(), "body": clip(&m.body, 4000) });
+                    if !m.from.is_empty() {
+                        item["from"] = json!(m.from);
+                    }
+                    item
+                }).collect::<Vec<_>>(),
                 "sent": sent_report,
                 "started": started_report,
                 // Why texts can't be read or sent here (FeedHQ may show it).
@@ -216,6 +268,9 @@ impl Run {
             }
             if let Some(handle) = &saved.handle {
                 body["handle"] = json!(handle);
+            }
+            if let Some(t) = tapbacks {
+                body["tapbacks"] = json!(t);
             }
             body["texting"] = json!(if saved.off { "off" } else if claim { "claim" } else { "auto" });
             let res = http
@@ -277,6 +332,24 @@ impl Run {
                     save(&self.state_file, &saved);
                 }
             }
+            if let Some(list) = reply.get("guests").and_then(Value::as_array) {
+                let mut guests: Vec<String> = list
+                    .iter()
+                    .flat_map(|g| {
+                        let one = g.get("handle").and_then(Value::as_str).map(str::to_string);
+                        let more = g.get("variants").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+                        one.into_iter().chain(more)
+                    })
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .collect();
+                guests.sort();
+                guests.dedup();
+                if guests != saved.guests {
+                    saved.guests = guests;
+                    save(&self.state_file, &saved);
+                }
+            }
             if enabled && saved.after.is_none() {
                 if saved.handle.is_some() {
                     match self.messages.read(&saved.senders(), None) {
@@ -291,12 +364,27 @@ impl Run {
 
             // A Mac that doesn't text sends nothing and starts nothing.
             let handed = |key: &str| if here { reply.get(key).and_then(Value::as_array).cloned().unwrap_or_default() } else { Vec::new() };
+            // Tapbacks first: Messages puts one on the newest text, so it
+            // goes on before any reply lands under it.
+            for tap in handed("reactions") {
+                let (Some(row), Some(kind)) = (tap.get("externalId").and_then(Value::as_str).and_then(|r| r.parse::<i64>().ok()), tap.get("tapback").and_then(Value::as_str)) else { continue };
+                if !enabled || !done_taps.insert(format!("{row}:{kind}")) || tapback_key(kind).is_none() {
+                    continue;
+                }
+                tapbacks = Some(match self.messages.tapback(row, kind) {
+                    Ok(()) => "ok",
+                    Err(Tapback::NeedsAccessibility) => "needs_accessibility",
+                    Err(Tapback::Unavailable) => "unavailable",
+                });
+            }
             for out in handed("outbound") {
                 let (Some(id), Some(text)) = (out.get("id").and_then(Value::as_str), out.get("body").and_then(Value::as_str)) else { continue };
                 if !done_out.insert(id.to_string()) {
                     continue;
                 }
-                let result = match (&saved.handle, enabled) {
+                // `to`: a guest's reply goes to the guest.
+                let to = out.get("to").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| saved.handle.clone());
+                let result = match (&to, enabled) {
                     (Some(h), true) => self.messages.send(h, text),
                     _ => Err("Texting is off.".to_string()),
                 };
@@ -320,6 +408,9 @@ impl Run {
                     Err(e) => problem = Some(e),
                 }
             }
+            if problem.is_none() && tapbacks == Some("needs_accessibility") {
+                problem = Some(ACCESSIBILITY.to_string());
+            }
             last_problem = if enabled { problem.clone() } else { None };
             let handle_now = saved.handle.clone();
             let off = saved.off;
@@ -331,15 +422,20 @@ impl Run {
                 s.elsewhere = elsewhere.clone();
                 s.off = off;
             });
-            // Report what was just sent straight away; otherwise wait.
+            // Report what was just sent straight away; otherwise wait,
+            // looking at Messages every second for a new text to pass on.
             let wait = if !sent_report.is_empty() || !started_report.is_empty() {
                 1
             } else if enabled {
-                reply.get("nextPollSeconds").and_then(Value::as_u64).unwrap_or(DEFAULT_POLL).clamp(5, 300)
+                reply.get("nextPollSeconds").and_then(Value::as_u64).unwrap_or(DEFAULT_POLL).clamp(1, 300)
             } else {
                 OFF_POLL
             };
-            self.nap(Duration::from_secs(wait));
+            let watch = match (enabled, saved.after, &saved.handle) {
+                (true, Some(after), Some(_)) => Some((saved.senders(), after)),
+                _ => None,
+            };
+            self.nap_watching(Duration::from_secs(wait), watch);
         }
     }
 
@@ -349,14 +445,39 @@ impl Run {
         }
     }
 
-    fn nap(&self, d: Duration) {
+    /// Wait up to `d`, ending early when a new text from `senders` after
+    /// row `after` is in Messages.
+    fn nap_watching(&mut self, d: Duration, watch: Option<(Vec<String>, i64)>) {
+        let Some((senders, after)) = watch else {
+            self.nap(d);
+            return;
+        };
+        let mut left = d;
+        while !left.is_zero() && !self.stop.load(Ordering::SeqCst) {
+            let step = left.min(WATCH);
+            if self.nap(step) || self.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            left = left.saturating_sub(step);
+            if matches!(self.messages.read(&senders, Some(after)), Ok((got, _)) if !got.is_empty()) {
+                return;
+            }
+        }
+    }
+
+    /// Wait up to `d`; true when the wait was cut short by a poke.
+    fn nap(&self, d: Duration) -> bool {
         let step = Duration::from_millis(100);
         let mut left = d;
-        while !self.stop.load(Ordering::SeqCst) && !self.poke.swap(false, Ordering::SeqCst) && !left.is_zero() {
+        while !self.stop.load(Ordering::SeqCst) && !left.is_zero() {
+            if self.poke.swap(false, Ordering::SeqCst) {
+                return true;
+            }
             let s = left.min(step);
             std::thread::sleep(s);
             left -= s;
         }
+        false
     }
 }
 
@@ -365,6 +486,7 @@ impl Saved {
     fn senders(&self) -> Vec<String> {
         let mut all = self.handles.clone();
         all.extend(self.handle.clone());
+        all.extend(self.guests.iter().cloned());
         all
     }
 }
@@ -449,6 +571,47 @@ impl Default for MacMessages {
 }
 
 impl Messages for MacMessages {
+    fn tapback(&mut self, row: i64, kind: &str) -> Result<(), Tapback> {
+        let key = tapback_key(kind).ok_or(Tapback::Unavailable)?;
+        let (guid, handle, top) = tapback_target(&self.db, row).ok_or(Tapback::Unavailable)?;
+        // Open that conversation, then Cmd-T and the tapback's number key.
+        Command::new("/usr/bin/open").arg(format!("imessage://{handle}")).output().map_err(|_| Tapback::Unavailable)?;
+        std::thread::sleep(Duration::from_millis(800));
+        let script = [
+            "on run argv",
+            "tell application \"Messages\" to activate",
+            "delay 0.4",
+            "tell application \"System Events\" to tell process \"Messages\"",
+            "set frontmost to true",
+            "keystroke \"t\" using command down",
+            "delay 0.5",
+            "keystroke (item 1 of argv)",
+            "end tell",
+            "end run",
+        ];
+        let mut cmd = Command::new("/usr/bin/osascript");
+        for line in script {
+            cmd.arg("-e").arg(line);
+        }
+        let out = cmd.arg(key).output().map_err(|_| Tapback::Unavailable)?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(if ["assistive access", "-1719", "-25211", "-1743", "Not authorized"].iter().any(|m| err.contains(m)) {
+                Tapback::NeedsAccessibility
+            } else {
+                Tapback::Unavailable
+            });
+        }
+        // Only "ok" once Messages has it.
+        for _ in 0..20 {
+            if tapback_landed(&self.db, &guid, kind, top) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err(Tapback::Unavailable)
+    }
+
     fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
         read_chat_db(&self.db, handles, after)
     }
@@ -478,6 +641,51 @@ impl Messages for MacMessages {
             format!("Messages couldn't send it: {}", clip(err.trim(), 300))
         })
     }
+}
+
+/// What a tapback on row `row` needs from Messages' database: the text's
+/// guid and sender, provided it is a text the person sent and still the
+/// newest message in its conversation (Messages' Cmd-T picker acts on the
+/// newest one). Also the newest row id, to look for the tapback after.
+pub fn tapback_target(db: &Path, row: i64) -> Option<(String, String, i64)> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let (guid, from_me, handle, chat): (String, i64, Option<String>, i64) = conn
+        .query_row(
+            "SELECT m.guid, m.is_from_me, h.id, j.chat_id FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id \
+             JOIN chat_message_join j ON j.message_id = m.ROWID WHERE m.ROWID = ?1",
+            [row],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()??;
+    let newest: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(j.message_id) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id \
+             WHERE j.chat_id = ?1 AND COALESCE(m.associated_message_type, 0) = 0",
+            [chat],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let top: i64 = conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).ok()?;
+    let handle = handle.filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || "+@._-".contains(c)))?;
+    (from_me == 0 && newest == Some(row)).then_some((guid, handle, top))
+}
+
+/// Whether this Mac's tapback `kind` on the text `guid` is in Messages'
+/// database after row `after`.
+pub fn tapback_landed(db: &Path, guid: &str, kind: &str, after: i64) -> bool {
+    use rusqlite::{Connection, OpenFlags};
+    let Some(code) = tapback_key(kind).and_then(|k| k.parse::<i64>().ok()).map(|n| 1999 + n) else { return false };
+    let Ok(conn) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return false };
+    conn.query_row(
+        "SELECT COUNT(*) FROM message WHERE ROWID > ?1 AND is_from_me = 1 AND associated_message_type = ?2 \
+         AND (associated_message_guid = ?3 OR associated_message_guid LIKE '%/' || ?3)",
+        rusqlite::params![after, code, guid],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
 }
 
 pub fn read_chat_db(db: &Path, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
@@ -517,7 +725,7 @@ pub fn read_chat_db(db: &Path, handles: &[String], after: Option<i64>) -> Result
         let body = text.filter(|t| !t.trim().is_empty()).or_else(|| blob.as_deref().and_then(attributed_text)).unwrap_or_default();
         let body = body.replace('\u{fffc}', "").trim().to_string();
         if !body.is_empty() {
-            out.push(Inbound { row: id, body });
+            out.push(Inbound { row: id, body, from });
         }
     }
     // With 200 rows read, the next check carries on from the last one.
@@ -589,7 +797,7 @@ mod tests {
              INSERT INTO message VALUES (6, '  START  ', NULL, 1, 0, '');",
         );
         let (got, top) = read_chat_db(&db, &hs(&["+1 555 123 4567"]), Some(1)).unwrap();
-        assert_eq!(got, vec![Inbound { row: 2, body: "YES".into() }, Inbound { row: 6, body: "START".into() }]);
+        assert_eq!(got, vec![Inbound { row: 2, body: "YES".into(), from: "+15551234567".into() }, Inbound { row: 6, body: "START".into(), from: "+15551234567".into() }]);
         assert_eq!(top, 6);
         assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
         // Texts from the person's Apple ID email count too, once FeedHQ
@@ -601,7 +809,7 @@ mod tests {
         );
         assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
         let (got, _) = read_chat_db(&db, &hs(&["5551234567", "todd@icloud.com"]), Some(6)).unwrap();
-        assert_eq!(got, vec![Inbound { row: 7, body: "from my email".into() }]);
+        assert_eq!(got, vec![Inbound { row: 7, body: "from my email".into(), from: "Todd@iCloud.com".into() }]);
         assert!(read_chat_db(&db, &[], Some(0)).unwrap().0.is_empty());
         assert_eq!(read_chat_db(&dir.join("missing/chat.db"), &hs(&["x"]), None).unwrap_err(), FULL_DISK);
         let _ = std::fs::remove_dir_all(&dir);
@@ -610,8 +818,13 @@ mod tests {
     struct FakeMessages {
         inbox: Arc<Mutex<Vec<Inbound>>>,
         sent: Arc<Mutex<Vec<(String, String)>>>,
+        taps: Arc<Mutex<Vec<(i64, String)>>>,
     }
     impl Messages for FakeMessages {
+        fn tapback(&mut self, row: i64, kind: &str) -> Result<(), Tapback> {
+            self.taps.lock().unwrap().push((row, kind.into()));
+            Ok(())
+        }
         fn read(&mut self, _handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
             let inbox = self.inbox.lock().unwrap();
             let top = inbox.iter().map(|m| m.row).max().unwrap_or(0);
@@ -639,7 +852,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", l.local_addr().unwrap());
         let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into() }]));
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new() }]));
         let (b, ib) = (bodies.clone(), inbox.clone());
         std::thread::spawn(move || {
             for (n, s) in l.incoming().enumerate() {
@@ -654,7 +867,7 @@ mod tests {
                     0 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[],"starts":[],"nextPollSeconds":5}),
                     1 => {
                         // The person texts after texting was switched on.
-                        ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into() });
+                        ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new() });
                         json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build."}],"nextPollSeconds":5})
                     }
                     2 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[],"nextPollSeconds":5}),
@@ -669,7 +882,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("billable-texting-run-{}", std::process::id()));
         let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let engine = Arc::new(FakeEngine(Mutex::default()));
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
         let began = Instant::now();
         while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(50));
@@ -691,6 +904,98 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), vec![("+15551234567".to_string(), "Reply Desk: Posted 2 replies.".to_string())]);
         assert_eq!(bodies[3]["inbound"], json!([]));
         assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passes_texts_on_at_once_with_tapbacks_and_guests() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<(Instant, Value)>>> = Arc::default();
+        let b = bodies.clone();
+        std::thread::spawn(move || {
+            for (n, s) in l.incoming().enumerate() {
+                let s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                let Ok(Some(req)) = read_request(&mut r) else { continue };
+                b.lock().unwrap().push((Instant::now(), serde_json::from_slice(&req.body).unwrap()));
+                let reply = match n {
+                    // A long wait: a new text must not wait for it.
+                    0 => json!({"ok":true,"enabled":true,"handle":"+15551234567","guests":[{"handle":"+15550001111","variants":["555-000-1111"]}],"outbound":[],"starts":[],"nextPollSeconds":120}),
+                    1 => json!({"ok":true,"enabled":true,"handle":"+15551234567",
+                        "reactions":[{"externalId":"11","tapback":"love"},{"externalId":"11","tapback":"love"},{"externalId":"11","tapback":"wave"}],
+                        "outbound":[{"id":"00000000-0000-0000-0000-000000000002","body":"Hi Sam","to":"+15550001111"}],"starts":[],"nextPollSeconds":120}),
+                    _ => {
+                        write_response(&mut w, 401, &[], b"{}", false).unwrap();
+                        continue;
+                    }
+                };
+                write_response(&mut w, 200, &[("Content-Type", "application/json")], reply.to_string().as_bytes(), false).unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("billable-texting-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("texting.json");
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new() }]));
+        let (sent, taps): (Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Vec<(i64, String)>>>) = Default::default();
+        let messages = FakeMessages { inbox: inbox.clone(), sent: sent.clone(), taps: taps.clone() };
+        let link = TextLink::start_with(Arc::new(FakeEngine(Mutex::default())), Box::new(messages), &origin, "bhq_test", state.clone(), None);
+        let began = Instant::now();
+        while bodies.lock().unwrap().is_empty() && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let texted = Instant::now();
+        inbox.lock().unwrap().push(Inbound { row: 11, body: "hey".into(), from: "+15550001111".into() });
+        while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(link.status().refused);
+        let bodies = bodies.lock().unwrap();
+        // Passed on within a couple of seconds, not after the 120-second wait.
+        assert!(bodies[1].0.duration_since(texted) < Duration::from_secs(3), "took {:?}", bodies[1].0.duration_since(texted));
+        assert_eq!(bodies[1].1["inbound"], json!([{"externalId":"11","body":"hey","from":"+15550001111"}]));
+        assert!(bodies[1].1.get("tapbacks").is_none());
+        // One real tapback (asked twice, and an unknown kind skipped), and the reply goes to the guest.
+        assert_eq!(*taps.lock().unwrap(), vec![(11, "love".to_string())]);
+        assert_eq!(*sent.lock().unwrap(), vec![("+15550001111".to_string(), "Hi Sam".to_string())]);
+        assert_eq!(bodies[2].1["tapbacks"], "ok");
+        // Guests are kept, so their texts are read after a restart too.
+        assert_eq!(load(&state).senders(), vec!["+15551234567", "+15550001111", "555-000-1111"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_the_newest_text_for_a_tapback() {
+        let dir = std::env::temp_dir().join(format!("billable-texting-tap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chat.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+             CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT, handle_id INTEGER, is_from_me INTEGER, associated_message_type INTEGER, associated_message_guid TEXT);
+             CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+             INSERT INTO handle VALUES (1, '+15551234567');
+             INSERT INTO message VALUES (1, 'G1', 1, 0, 0, NULL), (2, 'G2', 1, 0, 0, NULL), (3, 'G3', 1, 1, 0, NULL);
+             INSERT INTO chat_message_join VALUES (1, 1), (1, 2), (2, 3);",
+        )
+        .unwrap();
+        // Row 2 is the newest in its chat; row 1 isn't; row 3 is this Mac's own.
+        assert_eq!(tapback_target(&db, 2), Some(("G2".into(), "+15551234567".into(), 3)));
+        assert_eq!(tapback_target(&db, 1), None);
+        assert_eq!(tapback_target(&db, 3), None);
+        assert_eq!(tapback_target(&db, 99), None);
+        // A tapback on the newest text doesn't count as a newer message.
+        c.execute_batch("INSERT INTO message VALUES (4, 'G4', 1, 1, 2000, 'p:0/G2'); INSERT INTO chat_message_join VALUES (1, 4);").unwrap();
+        assert!(tapback_target(&db, 2).is_some());
+        assert!(tapback_landed(&db, "G2", "love", 3));
+        assert!(!tapback_landed(&db, "G2", "like", 3));
+        assert!(!tapback_landed(&db, "G2", "love", 4));
+        assert!(!tapback_landed(&db, "G1", "love", 3));
+        assert_eq!(tapback_key("question"), Some("6"));
+        assert_eq!(tapback_key("wave"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -734,7 +1039,7 @@ mod tests {
             }
             assert!(f(&link.status()), "{:?}", link.status());
         };
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone() }), &origin, "bhq_test", state.clone(), None);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", state.clone(), None);
         wait(&link, &|s| !s.here);
         assert_eq!(link.status().elsewhere.as_deref(), Some("Mac mini"));
         assert!(!link.status().enabled);
@@ -753,7 +1058,7 @@ mod tests {
             assert_eq!(all[n - 1]["texting"], "off");
         }
         drop(link);
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone() }), &origin, "bhq_test", state, None);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", state, None);
         assert!(link.status().off);
         let began = Instant::now();
         while bodies.lock().unwrap().len() <= n && began.elapsed() < Duration::from_secs(20) {
