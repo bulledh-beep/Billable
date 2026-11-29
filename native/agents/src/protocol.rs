@@ -567,6 +567,10 @@ pub enum Event {
     /// Messages waiting for their time (features "schedule").
     #[serde(rename = "schedules.updated")]
     SchedulesUpdated { schedules: Vec<crate::limits::Schedule> },
+    /// Chrome was switched on (or off) for a chat, e.g. by itself because
+    /// the message needs a browser (features "browser").
+    #[serde(rename = "thread.browser")]
+    ThreadBrowser { thread_id: String, on: bool },
 }
 
 // ---------- Method params ----------

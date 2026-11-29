@@ -34,8 +34,8 @@ use crate::computer::{self, Region};
 
 pub const TOOL: &str = "hand_browser_to_person";
 /// Pictures are at most this many pixels on their long side.
-const LONG_SIDE: u32 = 1400;
-const QUALITY: u32 = 60;
+pub(crate) const LONG_SIDE: u32 = 1400;
+pub(crate) const QUALITY: u32 = 60;
 /// How long Billable keeps trying to reach FeedHQ before giving up.
 const OFFLINE_LIMIT: Duration = Duration::from_secs(120);
 
@@ -54,7 +54,7 @@ pub fn clear_credentials() {
     }
 }
 
-fn credentials() -> Option<(String, String)> {
+pub(crate) fn credentials() -> Option<(String, String)> {
     CREDS.lock().ok().and_then(|c| c.clone())
 }
 
@@ -239,7 +239,7 @@ impl Outcome {
     }
 }
 
-fn http() -> ureq::Agent {
+pub(crate) fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(20)))
@@ -248,7 +248,7 @@ fn http() -> ureq::Agent {
         .into()
 }
 
-fn post(agent: &ureq::Agent, url: &str, token: &str, body: &Value) -> Result<(u16, Value), String> {
+pub(crate) fn post(agent: &ureq::Agent, url: &str, token: &str, body: &Value) -> Result<(u16, Value), String> {
     let mut res = agent
         .post(url)
         .header("Authorization", format!("Bearer {token}"))
@@ -261,7 +261,7 @@ fn post(agent: &ureq::Agent, url: &str, token: &str, body: &Value) -> Result<(u1
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
-fn hash(bytes: &[u8]) -> u64 {
+pub(crate) fn hash(bytes: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     bytes.hash(&mut h);
     h.finish()
@@ -375,7 +375,7 @@ fn check_in(agent: &ureq::Agent, url: &str, token: &str, stop: &AtomicBool, scre
     }
 }
 
-fn nap(d: Duration, stop: &AtomicBool) {
+pub(crate) fn nap(d: Duration, stop: &AtomicBool) {
     let until = Instant::now() + d;
     while Instant::now() < until && !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(40).min(until.saturating_duration_since(Instant::now())));
