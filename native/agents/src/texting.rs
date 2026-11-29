@@ -949,7 +949,9 @@ pub fn top_row(db: &Path) -> Option<i64> {
     conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).ok()
 }
 
-/// Whether a file called `name` went out from this Mac after row `after`:
+/// Whether a file called `name` went out from this Mac after row `after`
+/// (or, since Messages may rename a file such as a contact card, any file
+/// this Mac sent after it: files go one at a time, `after` taken just before):
 /// None while there's no such message yet, Err with Messages' error code
 /// when it failed (the message's error, or a failed transfer).
 pub fn file_landed(db: &Path, after: i64, name: &str) -> Option<Result<(), i64>> {
@@ -959,7 +961,7 @@ pub fn file_landed(db: &Path, after: i64, name: &str) -> Option<Result<(), i64>>
         .query_row(
             "SELECT COALESCE(m.error, 0), COALESCE(a.transfer_state, 0) FROM message m \
              JOIN message_attachment_join j ON j.message_id = m.ROWID JOIN attachment a ON a.ROWID = j.attachment_id \
-             WHERE m.ROWID > ?1 AND m.is_from_me = 1 AND a.transfer_name = ?2 ORDER BY m.ROWID DESC LIMIT 1",
+             WHERE m.ROWID > ?1 AND m.is_from_me = 1 ORDER BY (a.transfer_name = ?2) DESC, m.ROWID DESC LIMIT 1",
             rusqlite::params![after, name],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -1221,17 +1223,24 @@ mod tests {
         add(&db, "INSERT INTO message VALUES (2, 1, 0); INSERT INTO attachment VALUES (2, '01-01.png', 1);
                   INSERT INTO message_attachment_join VALUES (2, 2);");
         assert_eq!(file_landed(&db, top, "01-01.png"), Some(Ok(())));
-        // A text from the person with that name isn't ours.
-        assert_eq!(file_landed(&db, top, "02-x.png"), None);
+        // A file from the person isn't ours.
+        let top = top_row(&db).unwrap();
         add(&db, "INSERT INTO message VALUES (3, 0, 0); INSERT INTO attachment VALUES (3, '02-x.png', 5);
                   INSERT INTO message_attachment_join VALUES (3, 3);");
         assert_eq!(file_landed(&db, top, "02-x.png"), None);
+        // Messages renamed it (a contact card): still ours.
+        let top = top_row(&db).unwrap();
+        add(&db, "INSERT INTO message VALUES (6, 1, 0); INSERT INTO attachment VALUES (6, 'FeedHQ.vcf', 5);
+                  INSERT INTO message_attachment_join VALUES (6, 6);");
+        assert_eq!(file_landed(&db, top, "01-FeedHQ.vcf"), Some(Ok(())));
         // Failed: the message's error, or a failed transfer.
-        add(&db, "INSERT INTO message VALUES (4, 1, 22); INSERT INTO attachment VALUES (4, '03-y.png', 0);
-                  INSERT INTO message_attachment_join VALUES (4, 4);
-                  INSERT INTO message VALUES (5, 1, 0); INSERT INTO attachment VALUES (5, '04-z.pdf', 6);
-                  INSERT INTO message_attachment_join VALUES (5, 5);");
+        let top = top_row(&db).unwrap();
+        add(&db, "INSERT INTO message VALUES (7, 1, 22); INSERT INTO attachment VALUES (7, '03-y.png', 0);
+                  INSERT INTO message_attachment_join VALUES (7, 7);");
         assert_eq!(file_landed(&db, top, "03-y.png"), Some(Err(22)));
+        let top = top_row(&db).unwrap();
+        add(&db, "INSERT INTO message VALUES (8, 1, 0); INSERT INTO attachment VALUES (8, '04-z.pdf', 6);
+                  INSERT INTO message_attachment_join VALUES (8, 8);");
         assert_eq!(file_landed(&db, top, "04-z.pdf"), Some(Err(-6)));
         let _ = std::fs::remove_dir_all(&dir);
     }
