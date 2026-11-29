@@ -1112,4 +1112,15 @@ mod tests {
         assert_eq!(body["have"], json!(["a"]));
         assert!(!body.to_string().contains("pppp"));
     }
+    /// A login sealed by FeedHQ's page (src/lib/vault/seal.ts, WebCrypto in
+    /// Node) opens here: the two sides agree on the scheme.
+    #[test]
+    fn opens_what_feedhqs_page_sealed() {
+        let k = SecretKey::from_slice(&[0x11; 32]).unwrap();
+        assert_eq!(public_key_b64(&k), "BAIX5hfwtkQ5KCePlpmeaaI6TywVK99tbN9m5bgCgtTtGUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q");
+        let sealed = Sealed { v: 1, epk: "BBT4IJAH4Buf4B5FCnt8iULLfwDgf7nfLeQjs-S22AOPLZfUAZ98eipkQKozdmkuFx1sch2I4JQi3kXiM6G_eA0".into(), iv: "0P74Rs-hgcWXK6d1".into(), ct: "Uk6z4OqZ14jWc_SBo9OoZ0vlHbTLf1ki2LnXxxigLtLK5oBjKSj3ppxLSVhXyWn3absqn_lC76FoeA".into() };
+        let p = open(&k, "0b7f6a4e-1f7e-4c55-9d1c-7c1d2a3b4c5d", &sealed).unwrap();
+        assert_eq!((p.u.as_str(), p.p.as_str()), ("todd@example.com", "p@ss wörd!"));
+    }
+
 }

@@ -18,6 +18,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
@@ -425,6 +426,8 @@ struct State {
     grants: HashMap<String, HashSet<String>>,
     /// Open "Let this chat use …?" cards: item id → (thread, grant).
     computer_cards: HashMap<String, (String, String)>,
+    /// Chats waiting while the person has their browser (takeover.rs): set to stop.
+    takeovers: HashMap<String, Arc<AtomicBool>>,
     /// The plan meter: each limit window as last reported (limits.rs).
     limits: Vec<crate::limits::Limit>,
     /// Messages to send at a set time; saved in meta "schedules".
@@ -564,6 +567,7 @@ impl State {
             claude_commands: Vec::new(),
             grants: HashMap::new(),
             computer_cards: HashMap::new(),
+            takeovers: HashMap::new(),
             limits: Vec::new(),
             schedules: Vec::new(),
             keeper: crate::keeper::Keeper::default(),
@@ -2297,6 +2301,10 @@ impl State {
         };
         t.updated_at = now_iso();
         self.save_thread(&t);
+        // Nobody is waiting for the browser any more.
+        if let Some(stop) = self.takeovers.remove(thread) {
+            stop.store(true, Ordering::SeqCst);
+        }
         // A turn that ended can't hear an answer; the card stays open.
         let (gone, keep): (Vec<Ask>, Vec<Ask>) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.thread == thread);
         self.asks = keep;
@@ -2345,6 +2353,7 @@ impl State {
                     // Saved logins: only chats with Chrome on.
                     if self.browser_on(&t.id) {
                         list.extend(vault::tools());
+                        list.push(crate::takeover::tool());
                     }
                 }
                 let _ = reply.send(Ok(tools));
@@ -2357,6 +2366,9 @@ impl State {
         }
         if name.starts_with(vault::PREFIX) {
             return self.vault_call(&t, args, reply);
+        }
+        if name == crate::takeover::TOOL {
+            return self.takeover_call(&t, args, reply);
         }
         let coordinator = |r: Result<Value, String>| {
             if seat == Seat::Coordinator {
@@ -2712,6 +2724,34 @@ impl State {
         let (thread, chat) = (t.id.clone(), t.title.clone());
         std::thread::spawn(move || {
             let result = vault::sign_in(&v, &vault::ChromeFiller, &thread, &chat, &args).map(|line| json!({ orchestrator::CONTENT: [{"type": "text", "text": line}] }));
+            let _ = reply.send(result);
+        });
+    }
+
+    /// Hand Chrome to the person (takeover.rs): the call waits, so the chat
+    /// is paused, until they hand it back, the link runs out or the turn ends.
+    fn takeover_call(&mut self, t: &Thread, args: Value, reply: Sender<Result<Value, String>>) {
+        if !self.turns.contains_key(&t.id) {
+            let _ = reply.send(Err("Use it while you're answering the person's message.".into()));
+            return;
+        }
+        if !self.browser_on(&t.id) {
+            let _ = reply.send(Err("This chat doesn't have Chrome.".into()));
+            return;
+        }
+        if self.takeovers.get(&t.id).is_some_and(|s| !s.load(Ordering::SeqCst)) {
+            let _ = reply.send(Err("The person already has the browser. Wait for that one.".into()));
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.takeovers.insert(t.id.clone(), stop.clone());
+        // Nothing else on this Mac uses the screen meanwhile.
+        self.screen_holder = Some(t.id.clone());
+        let thread = t.id.clone();
+        std::thread::spawn(move || {
+            let result = crate::takeover::run(&thread, &args, &stop).map(|text| json!({ orchestrator::CONTENT: [{"type": "text", "text": text}] }));
+            // Done: a second takeover may start.
+            stop.store(true, Ordering::SeqCst);
             let _ = reply.send(result);
         });
     }

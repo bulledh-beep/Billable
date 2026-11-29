@@ -312,7 +312,12 @@ fn remote_tick(cx: &mut App) {
             }
         }
     });
-    let Some((origin, token)) = creds else { return };
+    let Some((origin, token)) = creds else {
+        billable_agents::takeover::clear_credentials();
+        return;
+    };
+    // A chat handing Chrome to the person checks in with this Mac's token.
+    billable_agents::takeover::set_credentials(&origin, &token);
     if with(|b| b.remote.is_some() || b.refused_gen == Some(gen)) {
         return;
     }
