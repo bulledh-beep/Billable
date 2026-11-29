@@ -64,7 +64,15 @@ if [[ " ${*:-} " != *" --no-dmg "* ]]; then
   cp -R "$APP" "$STAGE/"
   ln -s /Applications "$STAGE/Applications"
   rm -f "$DMG"
-  hdiutil create -volname Billable -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null
+  # GitHub's Macs sometimes answer "Resource busy" here; try a few times.
+  for try in 1 2 3 4 5; do
+    if hdiutil create -volname Billable -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null; then
+      break
+    fi
+    [[ $try == 5 ]] && exit 1
+    echo "hdiutil busy, trying again ($try)"
+    sleep $((try * 5))
+  done
   rm -rf "$STAGE"
   echo "$DMG ($(du -sh "$DMG" | cut -f1))"
 fi
