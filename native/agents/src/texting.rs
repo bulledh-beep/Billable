@@ -35,10 +35,11 @@ pub trait TextEngine: Send + Sync + 'static {
 
 /// Where texts come from and go: Messages on this Mac (or a fake in tests).
 pub trait Messages: Send + 'static {
-    /// Texts from `handle` after row `after`, and the newest row id now.
-    /// `after` None: nothing is read, only the newest row id is found, so
-    /// switching texting on never sends old texts.
-    fn read(&mut self, handle: &str, after: Option<i64>) -> Result<(Vec<Inbound>, i64), String>;
+    /// Texts from any of `handles` (the person's number in every spelling
+    /// and their Apple ID emails) after row `after`, and the newest row id
+    /// now. `after` None: nothing is read, only the newest row id is found,
+    /// so switching texting on never sends old texts.
+    fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String>;
     fn send(&mut self, handle: &str, body: &str) -> Result<(), String>;
 }
 
@@ -71,6 +72,9 @@ pub struct TextStatus {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 struct Saved {
     handle: Option<String>,
+    /// Every way the person's texts can arrive (FeedHQ's `handles`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handles: Vec<String>,
     after: Option<i64>,
     /// "This Mac handles texting" is off: never take texting on this Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -190,8 +194,8 @@ impl Run {
             let mut inbound: Vec<Inbound> = Vec::new();
             let mut newest = saved.after;
             let mut problem = None;
-            if let (true, Some(handle)) = (enabled, saved.handle.clone()) {
-                match self.messages.read(&handle, saved.after) {
+            if let (true, Some(_)) = (enabled, &saved.handle) {
+                match self.messages.read(&saved.senders(), saved.after) {
                     Ok((got, top)) => {
                         inbound = got;
                         newest = Some(top.max(saved.after.unwrap_or(0)));
@@ -263,9 +267,19 @@ impl Run {
                 saved.after = None;
                 save(&self.state_file, &saved);
             }
+            // Older FeedHQ sends no `handles`: keep what we had.
+            if let Some(list) = reply.get("handles").and_then(Value::as_array) {
+                let mut handles: Vec<String> = list.iter().filter_map(Value::as_str).map(str::trim).filter(|h| !h.is_empty()).map(str::to_string).collect();
+                handles.sort();
+                handles.dedup();
+                if handles != saved.handles {
+                    saved.handles = handles;
+                    save(&self.state_file, &saved);
+                }
+            }
             if enabled && saved.after.is_none() {
-                if let Some(h) = saved.handle.clone() {
-                    match self.messages.read(&h, None) {
+                if saved.handle.is_some() {
+                    match self.messages.read(&saved.senders(), None) {
                         Ok((_, top)) => {
                             saved.after = Some(top);
                             save(&self.state_file, &saved);
@@ -343,6 +357,15 @@ impl Run {
             std::thread::sleep(s);
             left -= s;
         }
+    }
+}
+
+impl Saved {
+    /// The handles to read texts from: FeedHQ's `handles` and `handle`.
+    fn senders(&self) -> Vec<String> {
+        let mut all = self.handles.clone();
+        all.extend(self.handle.clone());
+        all
     }
 }
 
@@ -426,8 +449,8 @@ impl Default for MacMessages {
 }
 
 impl Messages for MacMessages {
-    fn read(&mut self, handle: &str, after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
-        read_chat_db(&self.db, handle, after)
+    fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
+        read_chat_db(&self.db, handles, after)
     }
 
     fn send(&mut self, handle: &str, body: &str) -> Result<(), String> {
@@ -457,7 +480,7 @@ impl Messages for MacMessages {
     }
 }
 
-pub fn read_chat_db(db: &Path, handle: &str, after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
+pub fn read_chat_db(db: &Path, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
     use rusqlite::{Connection, OpenFlags};
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_| FULL_DISK.to_string())?;
     let top: i64 = conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).map_err(|e| {
@@ -469,7 +492,7 @@ pub fn read_chat_db(db: &Path, handle: &str, after: Option<i64>) -> Result<(Vec<
         }
     })?;
     let Some(after) = after else { return Ok((Vec::new(), top)) };
-    let want = handle_key(handle);
+    let want: std::collections::HashSet<String> = handles.iter().map(|h| handle_key(h)).filter(|k| !k.is_empty()).collect();
     // Only one-to-one texts the person sent (not this Mac's own, not groups).
     let mut stmt = conn
         .prepare(
@@ -488,7 +511,7 @@ pub fn read_chat_db(db: &Path, handle: &str, after: Option<i64>) -> Result<(Vec<
         let (id, text, blob, from) = row;
         read += 1;
         last = last.max(id);
-        if handle_key(&from) != want || want.is_empty() {
+        if !want.contains(&handle_key(&from)) {
             continue;
         }
         let body = text.filter(|t| !t.trim().is_empty()).or_else(|| blob.as_deref().and_then(attributed_text)).unwrap_or_default();
@@ -529,6 +552,10 @@ mod tests {
         assert_eq!(attributed_text(b"nothing here"), None);
     }
 
+    fn hs(list: &[&str]) -> Vec<String> {
+        list.iter().map(|h| h.to_string()).collect()
+    }
+
     fn chat_db(dir: &Path) -> PathBuf {
         let path = dir.join("chat.db");
         let c = rusqlite::Connection::open(&path).unwrap();
@@ -552,7 +579,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = chat_db(&dir);
         // First look: nothing read, only where Messages is now.
-        assert_eq!(read_chat_db(&db, "555-123-4567", None).unwrap(), (vec![], 1));
+        assert_eq!(read_chat_db(&db, &hs(&["555-123-4567"]), None).unwrap(), (vec![], 1));
         add(
             &db,
             "INSERT INTO message VALUES (2, 'YES', NULL, 1, 0, NULL);
@@ -561,11 +588,22 @@ mod tests {
              INSERT INTO message VALUES (5, 'in a group', NULL, 1, 0, 'chat123');
              INSERT INTO message VALUES (6, '  START  ', NULL, 1, 0, '');",
         );
-        let (got, top) = read_chat_db(&db, "+1 555 123 4567", Some(1)).unwrap();
+        let (got, top) = read_chat_db(&db, &hs(&["+1 555 123 4567"]), Some(1)).unwrap();
         assert_eq!(got, vec![Inbound { row: 2, body: "YES".into() }, Inbound { row: 6, body: "START".into() }]);
         assert_eq!(top, 6);
-        assert!(read_chat_db(&db, "+15551234567", Some(6)).unwrap().0.is_empty());
-        assert_eq!(read_chat_db(&dir.join("missing/chat.db"), "x", None).unwrap_err(), FULL_DISK);
+        assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
+        // Texts from the person's Apple ID email count too, once FeedHQ
+        // lists it in `handles`.
+        add(
+            &db,
+            "INSERT INTO handle VALUES (3, 'Todd@iCloud.com');
+             INSERT INTO message VALUES (7, 'from my email', NULL, 3, 0, NULL);",
+        );
+        assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
+        let (got, _) = read_chat_db(&db, &hs(&["5551234567", "todd@icloud.com"]), Some(6)).unwrap();
+        assert_eq!(got, vec![Inbound { row: 7, body: "from my email".into() }]);
+        assert!(read_chat_db(&db, &[], Some(0)).unwrap().0.is_empty());
+        assert_eq!(read_chat_db(&dir.join("missing/chat.db"), &hs(&["x"]), None).unwrap_err(), FULL_DISK);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -574,7 +612,7 @@ mod tests {
         sent: Arc<Mutex<Vec<(String, String)>>>,
     }
     impl Messages for FakeMessages {
-        fn read(&mut self, _handle: &str, after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
+        fn read(&mut self, _handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
             let inbox = self.inbox.lock().unwrap();
             let top = inbox.iter().map(|m| m.row).max().unwrap_or(0);
             Ok(match after {
