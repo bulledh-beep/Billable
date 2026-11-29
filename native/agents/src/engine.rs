@@ -1303,7 +1303,8 @@ impl State {
     /// else Codex, on its default model, started with the job's prompt.
     fn text_job(&mut self, title: &str, prompt: &str, how: &crate::texting::JobHow) -> Result<String, String> {
         // Chrome is Claude Code's: a browser job doesn't fall back to Codex.
-        let agents: &[&str] = if how.browser { &["claude"] } else { &["claude", "codex"] };
+        let make = how.kind.as_deref() == Some("make");
+        let agents: &[&str] = if how.browser || make || how.model.is_some() { &["claude"] } else { &["claude", "codex"] };
         let agent = agents
             .iter()
             .find_map(|id| self.agents.iter().find(|a| a.id == *id && a.installed && a.signed_in))
@@ -1311,8 +1312,18 @@ impl State {
             .ok_or_else(|| if how.browser { "Claude Code isn't signed in on this Mac." } else { "Neither Claude Code nor Codex is signed in on this Mac." }.to_string())?;
         let prompt = if prompt.trim().is_empty() { title } else { prompt };
         let mode = how.mode.as_deref().and_then(Mode::parse);
+        let model = how.model.as_deref().filter(|m| agent.models.iter().any(|x| x.id == *m)).map(str::to_string).unwrap_or_else(|| agent.default_model.clone());
+        // A make job works in its own fresh folder, ~/FeedHQ/Made/<folder>.
+        let cwd = if make {
+            let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| "Billable can't find your home folder.".to_string())?;
+            let dir = crate::texting::fresh_folder(&home.join("FeedHQ/Made"), how.folder.as_deref().unwrap_or("made"));
+            std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make the folder for this job ({e})."))?;
+            Some(dir.to_string_lossy().into_owned())
+        } else {
+            None
+        };
         let made = self
-            .thread_create(ThreadCreateParams { agent: agent.id.clone(), model: agent.default_model.clone(), effort: None, cwd: None, role: None, project_id: None, mode })
+            .thread_create(ThreadCreateParams { agent: agent.id.clone(), model, effort: None, cwd, role: None, project_id: None, mode })
             .map_err(|e| e.message)?;
         let id = made["thread"]["id"].as_str().unwrap_or_default().to_string();
         if how.browser {

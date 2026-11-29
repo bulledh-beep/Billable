@@ -46,6 +46,38 @@ pub struct JobHow {
     pub browser: bool,
     /// The chat's permission mode ("ask", "edits", "trusted", "auto").
     pub mode: Option<String>,
+    /// "make": a job that makes something (images, documents) in its own
+    /// fresh folder, ~/FeedHQ/Made/<folder>.
+    pub kind: Option<String>,
+    /// The model to use ("opus", "sonnet"); the agent's default otherwise.
+    pub model: Option<String>,
+    /// A short name for a make job's folder.
+    pub folder: Option<String>,
+}
+
+/// A folder under `base` named for `slug` that doesn't exist yet
+/// ("carousel", then "carousel-2", …).
+pub fn fresh_folder(base: &Path, slug: &str) -> PathBuf {
+    let slug: String = slug.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).take(60).collect();
+    let slug = slug.trim_matches('-').to_string();
+    let slug = if slug.is_empty() { "made".to_string() } else { slug };
+    let mut dir = base.join(&slug);
+    let mut n = 2;
+    while dir.exists() {
+        dir = base.join(format!("{slug}-{n}"));
+        n += 1;
+    }
+    dir
+}
+
+/// At most this many files go with one text.
+const MAX_FILES: usize = 10;
+
+/// A file name safe to save under: letters, digits, '.', '-' and '_'.
+pub fn safe_name(name: &str) -> String {
+    let s: String = name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' }).take(80).collect();
+    let s = s.trim_start_matches('.').to_string();
+    if s.is_empty() { "file".into() } else { s }
 }
 
 /// Where texts come from and go: Messages on this Mac (or a fake in tests).
@@ -55,7 +87,15 @@ pub trait Messages: Send + 'static {
     /// now. `after` None: nothing is read, only the newest row id is found,
     /// so switching texting on never sends old texts.
     fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String>;
+    /// Whether there's anything new after `after`, cheaply (no files made).
+    fn peek(&mut self, handles: &[String], after: i64) -> bool {
+        matches!(self.read(handles, Some(after)), Ok((got, _)) if !got.is_empty())
+    }
     fn send(&mut self, handle: &str, body: &str) -> Result<(), String>;
+    /// Send the file at `path` as an attachment.
+    fn send_file(&mut self, _handle: &str, _path: &Path) -> Result<(), String> {
+        Err("This Mac can't send files by text.".into())
+    }
     /// Put a real tapback (`love`, `like`, `dislike`, `laugh`, `emphasize`
     /// or `question`) on the text at row `row`.
     fn tapback(&mut self, _row: i64, _kind: &str) -> Result<(), Tapback> {
@@ -74,6 +114,19 @@ pub enum Tapback {
 
 pub const ACCESSIBILITY: &str = "Billable can't add tapbacks. Turn on Accessibility for Billable in System Settings, Privacy & Security.";
 
+/// The macOS permission a texting problem is about, for FeedHQ.
+pub fn needs(problem: &str) -> Option<&'static str> {
+    if problem == FULL_DISK {
+        Some("full_disk_access")
+    } else if problem == ACCESSIBILITY {
+        Some("accessibility")
+    } else if problem.contains("Automation") {
+        Some("automation")
+    } else {
+        None
+    }
+}
+
 /// The number key for a tapback in Messages' Cmd-T picker.
 pub fn tapback_key(kind: &str) -> Option<&'static str> {
     Some(match kind {
@@ -87,13 +140,34 @@ pub fn tapback_key(kind: &str) -> Option<&'static str> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Inbound {
     pub row: i64,
     pub body: String,
     /// The sender's handle as Messages has it ("" when unknown).
     pub from: String,
+    /// Pictures and PDFs that came with it, ready for FeedHQ.
+    pub files: Vec<InboundFile>,
 }
+
+/// A picture (as JPEG, shrunk) or a PDF that came with a text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboundFile {
+    pub media_type: String,
+    /// Base64.
+    pub data: String,
+}
+
+/// At most this many files per text, as FeedHQ takes them.
+const FILES_PER_TEXT: usize = 3;
+/// FeedHQ's cap on one file's base64 (1.6 MB), as raw bytes.
+const FILE_BYTES: usize = 1_200_000;
+/// Base64 in one check-in, under FeedHQ's 4 MB request cap; the rest of
+/// a big batch goes at the next one.
+const BATCH_BASE64: usize = 3_000_000;
+/// A file still arriving holds its text back this long, then the text goes
+/// without it.
+const FILE_WAIT_SECS: f64 = 60.0;
 
 /// What the Settings line shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -166,6 +240,7 @@ impl TextLink {
             status: status.clone(),
             say: say.clone(),
             poke: poke.clone(),
+            files_dir: sent_dir(),
         };
         std::thread::Builder::new().name("billable-texting".into()).spawn(move || run.go()).ok();
         TextLink { stop, status, say, poke }
@@ -210,6 +285,28 @@ struct Run {
     status: Arc<Mutex<TextStatus>>,
     say: Arc<Mutex<Option<bool>>>,
     poke: Arc<AtomicBool>,
+    /// Where files are saved before Messages sends them (~/FeedHQ/Sent).
+    files_dir: PathBuf,
+}
+
+/// Where files to text are saved. Messages reads them from there, so a
+/// folder in the person's home, not a temporary one.
+fn sent_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BILLABLE_TEXT_FILES") {
+        return PathBuf::from(dir);
+    }
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("FeedHQ/Sent")
+}
+
+/// Drop sent files after a day (Messages keeps its own copy).
+fn prune_sent(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
+        if old && e.path().is_dir() {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 impl Run {
@@ -264,6 +361,9 @@ impl Run {
                     if !m.from.is_empty() {
                         item["from"] = json!(m.from);
                     }
+                    if !m.files.is_empty() {
+                        item["attachments"] = json!(m.files.iter().map(|f| json!({ "mediaType": f.media_type, "data": f.data })).collect::<Vec<_>>());
+                    }
                     item
                 }).collect::<Vec<_>>(),
                 "sent": sent_report,
@@ -280,6 +380,11 @@ impl Run {
             }
             if let Some(t) = tapbacks {
                 body["tapbacks"] = json!(t);
+            }
+            // A permission macOS took away (after an update, say), so FeedHQ
+            // can tell the person on their phone.
+            if let Some(need) = problem.as_deref().or(last_problem.as_deref()).and_then(needs) {
+                body["needs"] = json!(need);
             }
             body["texting"] = json!(if saved.off { "off" } else if claim { "claim" } else { "auto" });
             let res = http
@@ -393,8 +498,13 @@ impl Run {
                 }
                 // `to`: a guest's reply goes to the guest.
                 let to = out.get("to").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| saved.handle.clone());
+                let files: Vec<(String, String)> = out
+                    .get("attachments")
+                    .and_then(Value::as_array)
+                    .map(|list| list.iter().take(MAX_FILES).filter_map(|f| Some((f.get("url")?.as_str()?.to_string(), f.get("name").and_then(Value::as_str).unwrap_or("file").to_string()))).collect())
+                    .unwrap_or_default();
                 let result = match (&to, enabled) {
-                    (Some(h), true) => self.messages.send(h, text),
+                    (Some(h), true) => self.send_out(h, text, id, &files),
                     _ => Err("Texting is off.".to_string()),
                 };
                 if let Err(e) = &result {
@@ -415,6 +525,9 @@ impl Run {
                 let how = JobHow {
                     browser: job.get("browser").and_then(Value::as_bool).unwrap_or(false),
                     mode: job.get("mode").and_then(Value::as_str).map(str::to_string),
+                    kind: job.get("kind").and_then(Value::as_str).map(str::to_string),
+                    model: job.get("model").and_then(Value::as_str).map(str::to_string),
+                    folder: job.get("folder").and_then(Value::as_str).map(str::to_string),
                 };
                 match self.engine.start_job(title, prompt, &how) {
                     Ok(chat) => started_report.push(json!({ "messageId": id, "jobRef": chat })),
@@ -452,6 +565,29 @@ impl Run {
         }
     }
 
+    /// One outbound text: its words (when there are any), then each file in
+    /// order. Ok only once every part went.
+    fn send_out(&mut self, to: &str, text: &str, id: &str, files: &[(String, String)]) -> Result<(), String> {
+        if files.is_empty() || !text.trim().is_empty() {
+            self.messages.send(to, text)?;
+        }
+        if files.is_empty() {
+            return Ok(());
+        }
+        let dir = self.files_dir.join(safe_name(id));
+        prune_sent(&self.files_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't save the files to send ({e})."))?;
+        for (n, (url, name)) in files.iter().enumerate() {
+            if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1")) {
+                return Err(format!("{name} isn't a link Billable can fetch."));
+            }
+            let path = dir.join(format!("{:02}-{}", n + 1, safe_name(name)));
+            crate::attachments::download(url, &path)?;
+            self.messages.send_file(to, &path)?;
+        }
+        Ok(())
+    }
+
     fn set(&self, f: impl FnOnce(&mut TextStatus)) {
         if let Ok(mut s) = self.status.lock() {
             f(&mut s);
@@ -472,7 +608,7 @@ impl Run {
                 return;
             }
             left = left.saturating_sub(step);
-            if matches!(self.messages.read(&senders, Some(after)), Ok((got, _)) if !got.is_empty()) {
+            if self.messages.peek(&senders, after) {
                 return;
             }
         }
@@ -584,6 +720,33 @@ impl Default for MacMessages {
 }
 
 impl Messages for MacMessages {
+    fn send_file(&mut self, handle: &str, path: &Path) -> Result<(), String> {
+        // The path and handle go in as arguments, never into the script.
+        let script = [
+            "on run argv",
+            "set f to POSIX file (item 1 of argv)",
+            "tell application \"Messages\"",
+            "set svc to 1st account whose service type = iMessage",
+            "send f to participant (item 2 of argv) of svc",
+            "end tell",
+            "end run",
+        ];
+        let mut cmd = Command::new("/usr/bin/osascript");
+        for line in script {
+            cmd.arg("-e").arg(line);
+        }
+        let out = cmd.arg(path).arg(handle).output().map_err(|e| format!("Couldn't run Messages: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(if err.contains("-1743") || err.contains("Not authorized") {
+            "Billable isn't allowed to control Messages. Allow it in System Settings, Privacy & Security, Automation.".into()
+        } else {
+            format!("Messages couldn't send the file: {}", clip(err.trim(), 300))
+        })
+    }
+
     fn tapback(&mut self, row: i64, kind: &str) -> Result<(), Tapback> {
         let key = tapback_key(kind).ok_or(Tapback::Unavailable)?;
         let (guid, handle, top) = tapback_target(&self.db, row).ok_or(Tapback::Unavailable)?;
@@ -627,6 +790,10 @@ impl Messages for MacMessages {
 
     fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
         read_chat_db(&self.db, handles, after)
+    }
+
+    fn peek(&mut self, handles: &[String], after: i64) -> bool {
+        matches!(read_chat_db_with(&self.db, handles, Some(after), false), Ok((got, _)) if !got.is_empty())
     }
 
     fn send(&mut self, handle: &str, body: &str) -> Result<(), String> {
@@ -702,6 +869,113 @@ pub fn tapback_landed(db: &Path, guid: &str, kind: &str, after: i64) -> bool {
 }
 
 pub fn read_chat_db(db: &Path, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
+    read_chat_db_with(db, handles, after, true)
+}
+
+/// A file attached to a message row, as chat.db has it.
+struct RowFile {
+    path: Option<PathBuf>,
+    mime: String,
+    /// The transfer is finished (transfer_state 5) and the file is there.
+    ready: bool,
+}
+
+fn row_files(conn: &rusqlite::Connection, row: i64) -> Vec<RowFile> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT a.filename, a.mime_type, a.transfer_name, a.transfer_state FROM message_attachment_join j \
+         JOIN attachment a ON a.ROWID = j.attachment_id WHERE j.message_id = ?1 ORDER BY a.ROWID",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map([row], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?)));
+    let Ok(rows) = rows else { return Vec::new() };
+    rows.flatten()
+        .map(|(file, mime, name, state)| {
+            let path = file.filter(|f| !f.is_empty()).map(|f| match f.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => PathBuf::from(f),
+            });
+            let name = name.or_else(|| path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+            let mime = mime.filter(|m| !m.is_empty()).unwrap_or_else(|| mime_of(&name).to_string());
+            let ready = state.is_none_or(|s| s == 5) && path.as_ref().is_some_and(|p| p.is_file());
+            RowFile { path, mime, ready }
+        })
+        .filter(|f| wanted(&f.mime))
+        .collect()
+}
+
+/// Pictures and PDFs only (no video, audio or contact cards).
+fn wanted(mime: &str) -> bool {
+    mime.starts_with("image/") || mime == "application/pdf"
+}
+
+fn mime_of(name: &str) -> &'static str {
+    match name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("heic") => "image/heic",
+        Some("heif") => "image/heif",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// How long ago row `row` arrived, in seconds (chat.db counts from 2001,
+/// in nanoseconds on newer macOS). None when unknown.
+fn row_age(conn: &rusqlite::Connection, row: i64) -> Option<f64> {
+    let date: i64 = conn.query_row("SELECT date FROM message WHERE ROWID = ?1", [row], |r| r.get(0)).ok()?;
+    let secs = if date > 100_000_000_000 { date as f64 / 1e9 } else { date as f64 };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64() - 978_307_200.0;
+    Some(now - secs)
+}
+
+/// A file ready for FeedHQ: a picture as a JPEG at most 1600 px on its long
+/// side (quality 80, smaller if it's still too big), a PDF as it is. None
+/// when it can't be made small enough or isn't a kind FeedHQ takes.
+fn prepare_file(f: &RowFile) -> Option<InboundFile> {
+    use base64::Engine as _;
+    let path = f.path.as_ref()?;
+    let (media_type, bytes) = if f.mime == "application/pdf" {
+        ("application/pdf".to_string(), std::fs::read(path).ok()?)
+    } else {
+        ("image/jpeg".to_string(), shrink_image(path)?)
+    };
+    (bytes.len() <= FILE_BYTES).then(|| InboundFile { media_type, data: base64::engine::general_purpose::STANDARD.encode(bytes) })
+}
+
+/// The picture at `path` as a JPEG small enough for FeedHQ, through macOS's
+/// own `sips` (which also reads HEIC).
+fn shrink_image(path: &Path) -> Option<Vec<u8>> {
+    let dir = std::env::temp_dir().join(format!("billable-texts-in-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let out = dir.join("picture.jpg");
+    for (size, quality) in [(1600, 80), (1200, 65), (900, 55)] {
+        let _ = std::fs::remove_file(&out);
+        let ok = Command::new("/usr/bin/sips")
+            .args(["-s", "format", "jpeg", "-s", "formatOptions", &quality.to_string(), "--resampleHeightWidthMax", &size.to_string()])
+            .arg(path)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            return None;
+        }
+        let bytes = std::fs::read(&out).ok()?;
+        if bytes.len() <= 1_000_000 || size == 900 {
+            let _ = std::fs::remove_file(&out);
+            return (bytes.len() <= FILE_BYTES).then_some(bytes);
+        }
+    }
+    None
+}
+
+/// `read_chat_db`, and with `files` the pictures and PDFs made ready too
+/// (without, a text that has any counts as new, for a quick look).
+pub fn read_chat_db_with(db: &Path, handles: &[String], after: Option<i64>, files: bool) -> Result<(Vec<Inbound>, i64), String> {
     use rusqlite::{Connection, OpenFlags};
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_| FULL_DISK.to_string())?;
     let top: i64 = conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).map_err(|e| {
@@ -728,21 +1002,49 @@ pub fn read_chat_db(db: &Path, handles: &[String], after: Option<i64>) -> Result
     let mut out = Vec::new();
     let mut last = after;
     let mut read = 0;
+    let mut batch = 0usize;
+    // A row whose file is still arriving, or that would make this check-in
+    // too big: stop before it, and carry on from there next time.
+    let mut stop_before: Option<i64> = None;
     for row in rows.flatten() {
         let (id, text, blob, from) = row;
         read += 1;
-        last = last.max(id);
         if !want.contains(&handle_key(&from)) {
+            last = last.max(id);
             continue;
         }
         let body = text.filter(|t| !t.trim().is_empty()).or_else(|| blob.as_deref().and_then(attributed_text)).unwrap_or_default();
         let body = body.replace('\u{fffc}', "").trim().to_string();
-        if !body.is_empty() {
-            out.push(Inbound { row: id, body, from });
+        let found = row_files(&conn, id);
+        if !files {
+            last = last.max(id);
+            if !body.is_empty() || !found.is_empty() {
+                out.push(Inbound { row: id, body, from, files: Vec::new() });
+            }
+            continue;
+        }
+        if found.iter().any(|f| !f.ready) && row_age(&conn, id).is_none_or(|age| age < FILE_WAIT_SECS) {
+            stop_before = Some(id);
+            break;
+        }
+        let made: Vec<InboundFile> = found.iter().filter(|f| f.ready).filter_map(prepare_file).take(FILES_PER_TEXT).collect();
+        let size: usize = made.iter().map(|f| f.data.len()).sum();
+        if batch > 0 && batch + size > BATCH_BASE64 {
+            stop_before = Some(id);
+            break;
+        }
+        batch += size;
+        last = last.max(id);
+        if !body.is_empty() || !made.is_empty() {
+            out.push(Inbound { row: id, body, from, files: made });
         }
     }
-    // With 200 rows read, the next check carries on from the last one.
-    let newest = if read == 200 { last } else { top };
+    let newest = match stop_before {
+        Some(id) => id - 1,
+        // With 200 rows read, the next check carries on from the last one.
+        None if read == 200 => last,
+        None => top,
+    };
     Ok((out, newest))
 }
 
@@ -810,7 +1112,7 @@ mod tests {
              INSERT INTO message VALUES (6, '  START  ', NULL, 1, 0, '');",
         );
         let (got, top) = read_chat_db(&db, &hs(&["+1 555 123 4567"]), Some(1)).unwrap();
-        assert_eq!(got, vec![Inbound { row: 2, body: "YES".into(), from: "+15551234567".into() }, Inbound { row: 6, body: "START".into(), from: "+15551234567".into() }]);
+        assert_eq!(got, vec![Inbound { row: 2, body: "YES".into(), from: "+15551234567".into(), files: vec![] }, Inbound { row: 6, body: "START".into(), from: "+15551234567".into(), files: vec![] }]);
         assert_eq!(top, 6);
         assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
         // Texts from the person's Apple ID email count too, once FeedHQ
@@ -822,9 +1124,67 @@ mod tests {
         );
         assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
         let (got, _) = read_chat_db(&db, &hs(&["5551234567", "todd@icloud.com"]), Some(6)).unwrap();
-        assert_eq!(got, vec![Inbound { row: 7, body: "from my email".into(), from: "Todd@iCloud.com".into() }]);
+        assert_eq!(got, vec![Inbound { row: 7, body: "from my email".into(), from: "Todd@iCloud.com".into(), files: vec![] }]);
         assert!(read_chat_db(&db, &[], Some(0)).unwrap().0.is_empty());
         assert_eq!(read_chat_db(&dir.join("missing/chat.db"), &hs(&["x"]), None).unwrap_err(), FULL_DISK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_pictures_and_pdfs_with_texts() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("billable-texting-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chat.db");
+        let pdf = dir.join("menu.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 tiny").unwrap();
+        std::fs::write(dir.join("big.pdf"), vec![b'x'; FILE_BYTES + 1]).unwrap();
+        let now = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 978_307_200) as i64 * 1_000_000_000;
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(&format!(
+            "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+             CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB, handle_id INTEGER, is_from_me INTEGER, cache_roomnames TEXT, date INTEGER);
+             CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, mime_type TEXT, transfer_name TEXT, transfer_state INTEGER);
+             CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+             INSERT INTO handle VALUES (1, '+15551234567');
+             INSERT INTO message VALUES (1, char(65532), NULL, 1, 0, NULL, {now});
+             INSERT INTO attachment VALUES (1, '{pdf}', 'application/pdf', 'menu.pdf', 5);
+             INSERT INTO attachment VALUES (2, '{dir}/clip.mov', 'video/quicktime', 'clip.mov', 5);
+             INSERT INTO attachment VALUES (3, '{dir}/big.pdf', 'application/pdf', 'big.pdf', 5);
+             INSERT INTO message_attachment_join VALUES (1, 1), (1, 2), (1, 3);
+             INSERT INTO message VALUES (2, 'and this', NULL, 1, 0, NULL, {now});
+             INSERT INTO attachment VALUES (4, '{dir}/later.pdf', 'application/pdf', 'later.pdf', 1);
+             INSERT INTO message_attachment_join VALUES (2, 4);",
+            pdf = pdf.display(),
+            dir = dir.display(),
+        ))
+        .unwrap();
+        let hs = vec!["+15551234567".to_string()];
+        // A picture-only text keeps an empty body; video and the too-big PDF
+        // are left out; the text whose file is still arriving waits.
+        let (got, newest) = read_chat_db(&db, &hs, Some(0)).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 tiny");
+        assert_eq!(got, vec![Inbound { row: 1, body: String::new(), from: "+15551234567".into(), files: vec![InboundFile { media_type: "application/pdf".into(), data }] }]);
+        assert_eq!(newest, 1);
+        // A quick look still sees it, without making files.
+        assert!(read_chat_db_with(&db, &hs, Some(1), false).unwrap().0.len() == 1);
+        // Once it has arrived, it goes.
+        std::fs::write(dir.join("later.pdf"), b"%PDF later").unwrap();
+        c.execute_batch("UPDATE attachment SET transfer_state = 5 WHERE ROWID = 4;").unwrap();
+        let (got, _) = read_chat_db(&db, &hs, Some(1)).unwrap();
+        assert_eq!((got[0].row, got[0].body.as_str(), got[0].files.len()), (2, "and this", 1));
+        // A file that never arrives holds its text only a minute.
+        c.execute_batch(&format!(
+            "INSERT INTO message VALUES (3, 'stuck', NULL, 1, 0, NULL, {old});
+             INSERT INTO attachment VALUES (5, '{dir}/gone.pdf', 'application/pdf', 'gone.pdf', 1);
+             INSERT INTO message_attachment_join VALUES (3, 5);",
+            old = now - 120_000_000_000,
+            dir = dir.display(),
+        ))
+        .unwrap();
+        let (got, _) = read_chat_db(&db, &hs, Some(2)).unwrap();
+        assert_eq!((got[0].body.as_str(), got[0].files.len()), ("stuck", 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -832,8 +1192,14 @@ mod tests {
         inbox: Arc<Mutex<Vec<Inbound>>>,
         sent: Arc<Mutex<Vec<(String, String)>>>,
         taps: Arc<Mutex<Vec<(i64, String)>>>,
+        files: Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
     }
     impl Messages for FakeMessages {
+        fn send_file(&mut self, handle: &str, path: &Path) -> Result<(), String> {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            self.files.lock().unwrap().push((handle.into(), name, std::fs::read(path).unwrap()));
+            Ok(())
+        }
         fn tapback(&mut self, row: i64, kind: &str) -> Result<(), Tapback> {
             self.taps.lock().unwrap().push((row, kind.into()));
             Ok(())
@@ -866,7 +1232,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", l.local_addr().unwrap());
         let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new() }]));
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![] }]));
         let (b, ib) = (bodies.clone(), inbox.clone());
         std::thread::spawn(move || {
             for (n, s) in l.incoming().enumerate() {
@@ -881,8 +1247,8 @@ mod tests {
                     0 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[],"starts":[],"nextPollSeconds":5}),
                     1 => {
                         // The person texts after texting was switched on.
-                        ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new() });
-                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto"}],"nextPollSeconds":5})
+                        ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new(), files: vec![] });
+                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto","kind":"make","model":"sonnet","folder":"beach-carousel"}],"nextPollSeconds":5})
                     }
                     2 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[],"nextPollSeconds":5}),
                     _ => {
@@ -896,7 +1262,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("billable-texting-run-{}", std::process::id()));
         let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let engine = Arc::new(FakeEngine(Mutex::default(), Mutex::default()));
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
         let began = Instant::now();
         while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(50));
@@ -919,7 +1285,7 @@ mod tests {
         assert_eq!(bodies[3]["inbound"], json!([]));
         assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
         // An errand: Chrome on, in the mode FeedHQ asked for.
-        assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()) }]);
+        assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()), kind: Some("make".into()), model: Some("sonnet".into()), folder: Some("beach-carousel".into()) }]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -929,19 +1295,34 @@ mod tests {
         let origin = format!("http://{}", l.local_addr().unwrap());
         let bodies: Arc<Mutex<Vec<(Instant, Value)>>> = Arc::default();
         let b = bodies.clone();
+        let files_at = origin.clone();
         std::thread::spawn(move || {
-            for (n, s) in l.incoming().enumerate() {
+            let mut n = 0;
+            for s in l.incoming() {
                 let s = s.unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut w = s;
                 let Ok(Some(req)) = read_request(&mut r) else { continue };
+                // The pictures to text back.
+                if let Some(name) = req.path.strip_prefix("/files/") {
+                    write_response(&mut w, 200, &[("Content-Type", "image/png")], format!("png:{name}").as_bytes(), false).unwrap();
+                    continue;
+                }
+                n += 1;
+                let n = n - 1;
                 b.lock().unwrap().push((Instant::now(), serde_json::from_slice(&req.body).unwrap()));
                 let reply = match n {
                     // A long wait: a new text must not wait for it.
                     0 => json!({"ok":true,"enabled":true,"handle":"+15551234567","guests":[{"handle":"+15550001111","variants":["555-000-1111"]}],"outbound":[],"starts":[],"nextPollSeconds":120}),
                     1 => json!({"ok":true,"enabled":true,"handle":"+15551234567",
                         "reactions":[{"externalId":"11","tapback":"love"},{"externalId":"11","tapback":"love"},{"externalId":"11","tapback":"wave"}],
-                        "outbound":[{"id":"00000000-0000-0000-0000-000000000002","body":"Hi Sam","to":"+15550001111"}],"starts":[],"nextPollSeconds":120}),
+                        "outbound":[
+                            {"id":"00000000-0000-0000-0000-000000000002","body":"Hi Sam","to":"+15550001111"},
+                            {"id":"00000000-0000-0000-0000-000000000003","body":"","attachments":[
+                                {"url":format!("{files_at}/files/1"),"name":"Slide 1.png","mime":"image/png"},
+                                {"url":format!("{files_at}/files/2"),"name":"../slide 2.png","mime":"image/png"},
+                                {"url":"ftp://nope/3","name":"bad","mime":"image/png"}]}],
+                        "starts":[],"nextPollSeconds":120}),
                     _ => {
                         write_response(&mut w, 401, &[], b"{}", false).unwrap();
                         continue;
@@ -953,9 +1334,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("billable-texting-fast-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state = dir.join("texting.json");
-        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new() }]));
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![] }]));
         let (sent, taps): (Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Vec<(i64, String)>>>) = Default::default();
-        let messages = FakeMessages { inbox: inbox.clone(), sent: sent.clone(), taps: taps.clone() };
+        let files: Arc<Mutex<Vec<(String, String, Vec<u8>)>>> = Arc::default();
+        let messages = FakeMessages { inbox: inbox.clone(), sent: sent.clone(), taps: taps.clone(), files: files.clone() };
+        std::env::set_var("BILLABLE_TEXT_FILES", dir.join("sent"));
         let link = TextLink::start_with(Arc::new(FakeEngine(Mutex::default(), Mutex::default())), Box::new(messages), &origin, "bhq_test", state.clone(), None);
         let began = Instant::now();
         while bodies.lock().unwrap().is_empty() && began.elapsed() < Duration::from_secs(10) {
@@ -963,7 +1346,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(300));
         let texted = Instant::now();
-        inbox.lock().unwrap().push(Inbound { row: 11, body: "hey".into(), from: "+15550001111".into() });
+        inbox.lock().unwrap().push(Inbound { row: 11, body: "hey".into(), from: "+15550001111".into(), files: vec![] });
         while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -977,6 +1360,15 @@ mod tests {
         assert_eq!(*taps.lock().unwrap(), vec![(11, "love".to_string())]);
         assert_eq!(*sent.lock().unwrap(), vec![("+15550001111".to_string(), "Hi Sam".to_string())]);
         assert_eq!(bodies[2].1["tapbacks"], "ok");
+        // Pictures go as files, in order, with no empty text before them;
+        // the bad link fails the item.
+        assert_eq!(
+            files.lock().unwrap().iter().map(|(h, n, b)| (h.as_str(), n.as_str(), String::from_utf8_lossy(b).to_string())).collect::<Vec<_>>(),
+            vec![("+15551234567", "01-Slide_1.png", "png:1".to_string()), ("+15551234567", "02-_slide_2.png", "png:2".to_string())]
+        );
+        let reported = bodies[2].1["sent"].as_array().unwrap();
+        assert_eq!(reported[0], json!({"id":"00000000-0000-0000-0000-000000000002","ok":true}));
+        assert_eq!(reported[1]["ok"], false);
         // Guests are kept, so their texts are read after a restart too.
         assert_eq!(load(&state).senders(), vec!["+15551234567", "+15550001111", "555-000-1111"]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1012,6 +1404,16 @@ mod tests {
         assert!(!tapback_landed(&db, "G1", "love", 3));
         assert_eq!(tapback_key("question"), Some("6"));
         assert_eq!(tapback_key("wave"), None);
+        assert_eq!(safe_name("../My Slide.png"), "_My_Slide.png");
+        assert_eq!(safe_name(""), "file");
+        let base = dir.join("made");
+        assert_eq!(fresh_folder(&base, "Beach Carousel!"), base.join("beach-carousel"));
+        std::fs::create_dir_all(base.join("beach-carousel")).unwrap();
+        assert_eq!(fresh_folder(&base, "beach-carousel"), base.join("beach-carousel-2"));
+        assert_eq!(fresh_folder(&base, "../.."), base.join("made"));
+        assert_eq!(needs(FULL_DISK), Some("full_disk_access"));
+        assert_eq!(needs(ACCESSIBILITY), Some("accessibility"));
+        assert_eq!(needs("Messages couldn't send it: timeout"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1055,7 +1457,7 @@ mod tests {
             }
             assert!(f(&link.status()), "{:?}", link.status());
         };
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", state.clone(), None);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", state.clone(), None);
         wait(&link, &|s| !s.here);
         assert_eq!(link.status().elsewhere.as_deref(), Some("Mac mini"));
         assert!(!link.status().enabled);
@@ -1074,7 +1476,7 @@ mod tests {
             assert_eq!(all[n - 1]["texting"], "off");
         }
         drop(link);
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", state, None);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", state, None);
         assert!(link.status().off);
         let began = Instant::now();
         while bodies.lock().unwrap().len() <= n && began.elapsed() < Duration::from_secs(20) {
