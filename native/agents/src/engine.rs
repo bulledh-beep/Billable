@@ -160,6 +160,12 @@ enum Cmd {
     TextStop { thread: String },
     /// Whether a texted job is still working.
     TextRunning { thread: String, reply: Sender<bool> },
+    /// FeedHQ's answer to the browser chats report (live.rs).
+    BrowserListed(Vec<crate::live::Listed>),
+    /// The person took control of a chat's browser from FeedHQ: the chat stops.
+    BrowserTaken { thread: String },
+    /// A chat's live browser stopped streaming (handed back, nobody looking, over).
+    BrowserBack { thread: String, end: crate::live::WatchEnd },
     Shutdown(Sender<()>),
 }
 
@@ -428,6 +434,16 @@ struct State {
     computer_cards: HashMap<String, (String, String)>,
     /// Chats waiting while the person has their browser (takeover.rs): set to stop.
     takeovers: HashMap<String, Arc<AtomicBool>>,
+    /// Chats whose browser someone is watching from FeedHQ (live.rs): set to stop.
+    watching: HashMap<String, Arc<AtomicBool>>,
+    /// Chats stopped because the person took control of the browser: they start again when it's handed back.
+    held: HashSet<String>,
+    /// Handed back while the stopped turn was still ending: start once it has.
+    resume: HashMap<String, String>,
+    /// When the browser chats were last reported, whether that list had any, and a report in flight.
+    browser_report_at: Option<Instant>,
+    reported_any: bool,
+    reporting: Arc<AtomicBool>,
     /// The plan meter: each limit window as last reported (limits.rs).
     limits: Vec<crate::limits::Limit>,
     /// Messages to send at a set time; saved in meta "schedules".
@@ -568,6 +584,12 @@ impl State {
             grants: HashMap::new(),
             computer_cards: HashMap::new(),
             takeovers: HashMap::new(),
+            watching: HashMap::new(),
+            held: HashSet::new(),
+            resume: HashMap::new(),
+            browser_report_at: None,
+            reported_any: false,
+            reporting: Arc::new(AtomicBool::new(false)),
             limits: Vec::new(),
             schedules: Vec::new(),
             keeper: crate::keeper::Keeper::default(),
@@ -762,6 +784,9 @@ impl State {
                 });
                 self.reply(&to, result);
             }
+            Cmd::BrowserListed(listed) => self.browsers_listed(listed),
+            Cmd::BrowserTaken { thread } => self.browser_taken(&thread),
+            Cmd::BrowserBack { thread, end } => self.browser_back(&thread, end),
             Cmd::Shutdown(_) => {}
         }
     }
@@ -795,6 +820,15 @@ impl State {
         }
         if !self.waits.is_empty() {
             self.check_waits();
+        }
+        self.report_browsers();
+        if !self.resume.is_empty() {
+            let ready: Vec<String> = self.resume.keys().filter(|t| !self.turns.contains_key(*t)).cloned().collect();
+            for thread in ready {
+                if let Some(text) = self.resume.remove(&thread) {
+                    self.resume_after_handback(&thread, text);
+                }
+            }
         }
         if !self.asks.is_empty() {
             let (late, keep): (Vec<Ask>, Vec<Ask>) = std::mem::take(&mut self.asks).into_iter().partition(|a| now >= a.until);
@@ -2305,6 +2339,12 @@ impl State {
         if let Some(stop) = self.takeovers.remove(thread) {
             stop.store(true, Ordering::SeqCst);
         }
+        // Done with Chrome: no more pictures (unless the person has it now).
+        if !self.held.contains(thread) {
+            if let Some(stop) = self.watching.get(thread) {
+                stop.store(true, Ordering::SeqCst);
+            }
+        }
         // A turn that ended can't hear an answer; the card stays open.
         let (gone, keep): (Vec<Ask>, Vec<Ask>) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.thread == thread);
         self.asks = keep;
@@ -2754,6 +2794,96 @@ impl State {
             stop.store(true, Ordering::SeqCst);
             let _ = reply.send(result);
         });
+    }
+
+    // ---------- Watching the browser live (live.rs) ----------
+
+    /// Every few seconds while a chat with Chrome works: tell FeedHQ which,
+    /// off the engine thread. Once more after the last one ends, to end its row.
+    fn report_browsers(&mut self) {
+        if self.browser_report_at.is_some_and(|at| at.elapsed() < crate::live::REPORT_EVERY) {
+            return;
+        }
+        let mut threads: Vec<String> = self.turns.keys().filter(|t| self.browser_on(t)).cloned().collect();
+        for h in &self.held {
+            if !threads.contains(h) {
+                threads.push(h.clone());
+            }
+        }
+        if threads.is_empty() && !self.reported_any {
+            return;
+        }
+        if self.reporting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.browser_report_at = Some(Instant::now());
+        self.reported_any = !threads.is_empty();
+        let (tx, busy) = (self.tx.clone(), self.reporting.clone());
+        std::thread::spawn(move || {
+            let result = crate::live::report(&threads);
+            busy.store(false, Ordering::SeqCst);
+            if let Ok(listed) = result {
+                let _ = tx.send(Cmd::BrowserListed(listed));
+            }
+        });
+    }
+
+    /// Someone opened a chat's browser in FeedHQ: send it pictures.
+    fn browsers_listed(&mut self, listed: Vec<crate::live::Listed>) {
+        for l in listed {
+            if !l.wants_pictures() || self.watching.get(&l.thread).is_some_and(|s| !s.load(Ordering::SeqCst)) {
+                continue;
+            }
+            if !self.turns.contains_key(&l.thread) && !self.held.contains(&l.thread) {
+                continue;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            self.watching.insert(l.thread.clone(), stop.clone());
+            let (tx, thread, id) = (self.tx.clone(), l.thread.clone(), l.id.clone());
+            std::thread::spawn(move || {
+                let taken = (tx.clone(), thread.clone());
+                let end = crate::live::watch(&id, &stop, &mut || {
+                    let _ = taken.0.send(Cmd::BrowserTaken { thread: taken.1.clone() });
+                });
+                stop.store(true, Ordering::SeqCst);
+                let _ = tx.send(Cmd::BrowserBack { thread, end });
+            });
+        }
+    }
+
+    /// The person took control: the chat stops so it doesn't fight them for the mouse.
+    fn browser_taken(&mut self, thread: &str) {
+        self.held.insert(thread.to_string());
+        if self.turns.contains_key(thread) {
+            let _ = self.turn_stop(thread);
+        }
+    }
+
+    fn browser_back(&mut self, thread: &str, end: crate::live::WatchEnd) {
+        if self.watching.get(thread).is_some_and(|s| s.load(Ordering::SeqCst)) {
+            self.watching.remove(thread);
+        }
+        if !self.held.remove(thread) {
+            return;
+        }
+        let note = match &end {
+            crate::live::WatchEnd::Back(note) => note.clone(),
+            _ => None,
+        };
+        let text = crate::live::handed_back(note.as_deref());
+        if self.turns.contains_key(thread) {
+            self.resume.insert(thread.to_string(), text);
+        } else {
+            self.resume_after_handback(thread, text);
+        }
+    }
+
+    /// The chat carries on, told the browser was handed back.
+    fn resume_after_handback(&mut self, thread: &str, text: String) {
+        match self.begin_turn(TurnSendParams { thread_id: thread.to_string(), text, agent: None, model: None, effort: None, attachments: Vec::new() }) {
+            Ok(begun) => self.launch(begun),
+            Err(e) => eprintln!("[agents] couldn't start {thread} again after the browser was handed back: {}", e.message),
+        }
     }
 
     /// Do it, off the engine thread (a screenshot takes a moment).
