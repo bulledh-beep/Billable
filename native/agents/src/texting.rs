@@ -156,15 +156,20 @@ impl Run {
                     Err(e) => problem = Some(e),
                 }
             }
-            let body = json!({
-                "device": self.device,
-                "handle": saved.handle,
+            let mut body = json!({
                 "inbound": inbound.iter().map(|m| json!({ "externalId": m.row.to_string(), "body": clip(&m.body, 4000) })).collect::<Vec<_>>(),
                 "sent": sent_report,
                 "started": started_report,
                 // Why texts can't be read or sent here (FeedHQ may show it).
                 "problem": problem.as_ref().or(last_problem.as_ref()),
             });
+            // Unknown values are left out, not sent as null.
+            if let Some(device) = &self.device {
+                body["device"] = json!(device);
+            }
+            if let Some(handle) = &saved.handle {
+                body["handle"] = json!(handle);
+            }
             let res = http
                 .post(format!("{}/api/bots/texts", self.origin))
                 .header("Authorization", format!("Bearer {}", self.token))
@@ -179,8 +184,12 @@ impl Run {
                     self.stop.store(true, Ordering::SeqCst);
                     return;
                 }
-                _ => {
+                other => {
                     failures += 1;
+                    match &other {
+                        Ok((status, text)) => eprintln!("texting: FeedHQ answered {status}: {}", clip(text, 300)),
+                        Err(e) => eprintln!("texting: couldn't reach FeedHQ: {}", clip(e, 300)),
+                    }
                     self.set(|s| s.problem = problem.clone());
                     self.nap(Duration::from_secs((5 * 2u64.pow(failures.min(6))).min(300)));
                     continue;
@@ -227,7 +236,10 @@ impl Run {
                 if let Err(e) = &result {
                     problem = Some(e.clone());
                 }
-                sent_report.push(json!({ "id": id, "ok": result.is_ok(), "error": result.err().map(|e| clip(&e, 500)) }));
+                sent_report.push(match result {
+                    Ok(()) => json!({ "id": id, "ok": true }),
+                    Err(e) => json!({ "id": id, "ok": false, "error": clip(&e, 500) }),
+                });
             }
             for job in reply.get("starts").and_then(Value::as_array).cloned().unwrap_or_default() {
                 let Some(id) = job.get("messageId").and_then(Value::as_str) else { continue };
@@ -571,11 +583,13 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         // First check-in knows nothing yet; the old text is never sent.
         assert_eq!(bodies[0]["inbound"], json!([]));
+        // Nothing unknown goes as null.
+        assert!(bodies[0].get("handle").is_none());
         assert_eq!(bodies[0]["device"], "Mac");
         // The second carries nothing (texting just came on); the third has the new text and the reports.
         assert_eq!(bodies[1]["inbound"], json!([]));
         assert_eq!(bodies[2]["inbound"], json!([{"externalId":"11","body":"YES"}]));
-        assert_eq!(bodies[2]["sent"], json!([{"id":"00000000-0000-0000-0000-000000000001","ok":true,"error":null}]));
+        assert_eq!(bodies[2]["sent"], json!([{"id":"00000000-0000-0000-0000-000000000001","ok":true}]));
         assert_eq!(bodies[2]["started"], json!([{"messageId":"00000000-0000-0000-0000-0000000000aa","jobRef":"t_job"}]));
         assert_eq!(bodies[2]["handle"], "+15551234567");
         // Handed out again before FeedHQ heard: not sent twice.
