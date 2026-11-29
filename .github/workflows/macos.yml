@@ -109,6 +109,9 @@ jobs:
         env:
           BILLABLE_SIGNING_P12: ${{ secrets.BILLABLE_SIGNING_P12 }}
           BILLABLE_SIGNING_PASSWORD: ${{ secrets.BILLABLE_SIGNING_PASSWORD }}
+          # A release is never signed ad-hoc: that would cost every Mac its
+          # permissions again.
+          BILLABLE_REQUIRE_SIGNING: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: BILLABLE_SLICES="$RUNNER_TEMP/slices" scripts/bundle.sh
 
       - name: Check both architectures are in the app
@@ -156,7 +159,8 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -keyout "$T/key.pem" -out "$T/cert.pem" -days 30 -config "$T/cfg" 2>/dev/null
           LEGACY=$(openssl version | grep -q '^OpenSSL 3' && echo -legacy || true)
           openssl pkcs12 -export $LEGACY -inkey "$T/key.pem" -in "$T/cert.pem" -name test -out "$T/t.p12" -passout pass:test
-          export BILLABLE_SIGNING_SHA1=$(openssl x509 -in "$T/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+          # bundle.sh reads the hash from the certificate itself.
+          SHA1=$(openssl x509 -in "$T/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
           export BILLABLE_SIGNING_P12=$(base64 < "$T/t.p12" | tr -d '\n') BILLABLE_SIGNING_PASSWORD=test BILLABLE_REQUIRE_SIGNING=1
           for n in 1 2; do
             BILLABLE_SLICES="$RUNNER_TEMP/slices" scripts/bundle.sh --no-dmg
@@ -168,7 +172,7 @@ jobs:
           done
           cat "$T/req1"
           diff "$T/req1" "$T/req2"
-          grep -qi "identifier \"com.billable.app\" and certificate leaf = H\"$BILLABLE_SIGNING_SHA1\"" "$T/req1"
+          grep -qi "identifier \"com.billable.app\" and certificate leaf = H\"$SHA1\"" "$T/req1"
           scripts/smoke-test.sh release/Billable.app arm64
 
   intel:
@@ -261,7 +265,9 @@ jobs:
     name: Publish the release
     # A v* tag, or Run workflow on main (the tag is then made from the version).
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-    needs: [tests, universal, intel, intel-install]
+    # The Intel jobs still run and report, but a release doesn't wait for
+    # the slower Intel runners.
+    needs: [tests, universal]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -259,17 +259,39 @@ fn api_get(url: &str) -> Result<(u16, String)> {
     Ok((status, body))
 }
 
+/// The last `releases/latest` answer and its ETag. Asking again with the
+/// ETag gets a 304 when nothing changed, which GitHub doesn't count
+/// against the hourly limit, so Billable can ask every minute.
+static LATEST: Mutex<Option<(String, GitHubRelease)>> = Mutex::new(None);
+
 /// GitHub's `releases/latest`.
 pub fn fetch_latest_release() -> Result<GitHubRelease> {
     let url = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");
-    let (status, body) = api_get(&url)?;
+    let known = LATEST.lock().ok().and_then(|l| l.clone());
+    let mut req = agent().get(&url).header("Accept", "application/vnd.github+json");
+    if let Some((etag, _)) = &known {
+        req = req.header("If-None-Match", etag);
+    }
+    let mut res = req.call()?;
+    let status = res.status().as_u16();
+    if status == 304 {
+        if let Some((_, release)) = known {
+            return Ok(release);
+        }
+    }
+    let etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let body = res.body_mut().read_to_string()?;
     if status == 404 {
         bail!("No releases published yet");
     }
     if status != 200 {
         bail!("GitHub API {status}: {}", billable_core::js::js_slice(&body, 200));
     }
-    serde_json::from_str(&body).map_err(|e| anyhow!("Bad JSON from GitHub: {e}"))
+    let release: GitHubRelease = serde_json::from_str(&body).map_err(|e| anyhow!("Bad JSON from GitHub: {e}"))?;
+    if let (Some(etag), Ok(mut l)) = (etag, LATEST.lock()) {
+        *l = Some((etag, release.clone()));
+    }
+    Ok(release)
 }
 
 /// The release notes for a version tag; `None` when there's no such release.

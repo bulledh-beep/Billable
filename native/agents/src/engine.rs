@@ -247,7 +247,7 @@ impl crate::texting::TextEngine for Engine {
     fn start_job(&self, title: &str, prompt: &str, how: &crate::texting::JobHow) -> Result<String, String> {
         let (reply, rx) = mpsc::channel();
         self.tx.send(Cmd::TextJob { title: title.to_string(), prompt: prompt.to_string(), how: how.clone(), reply }).map_err(|_| "Billable's agents have stopped.".to_string())?;
-        rx.recv_timeout(Duration::from_secs(20)).map_err(|_| "Billable's agents didn't answer.".to_string())?
+        rx.recv_timeout(Duration::from_secs(20)).map_err(|_| crate::texting::NO_ANSWER.to_string())?
     }
 }
 
@@ -1305,11 +1305,18 @@ impl State {
         // Chrome is Claude Code's: a browser job doesn't fall back to Codex.
         let make = how.kind.as_deref() == Some("make");
         let agents: &[&str] = if how.browser || make || how.model.is_some() { &["claude"] } else { &["claude", "codex"] };
-        let agent = agents
-            .iter()
-            .find_map(|id| self.agents.iter().find(|a| a.id == *id && a.installed && a.signed_in))
-            .cloned()
-            .ok_or_else(|| if how.browser { "Claude Code isn't signed in on this Mac." } else { "Neither Claude Code nor Codex is signed in on this Mac." }.to_string())?;
+        let Some(agent) = agents.iter().find_map(|id| self.agents.iter().find(|a| a.id == *id && a.installed && a.signed_in)).cloned() else {
+            // It may have been installed or signed in since Billable looked:
+            // look again, so the next try (texting.rs) sees it.
+            self.refresh_agents(None);
+            let claude = self.agents.iter().find(|a| a.id == "claude");
+            return Err(match (agents.len(), claude.is_some_and(|a| a.installed)) {
+                (1, false) => "Claude Code isn't installed on this Mac.",
+                (1, true) => "Claude Code isn't signed in on this Mac.",
+                _ => "Neither Claude Code nor Codex is signed in on this Mac.",
+            }
+            .to_string());
+        };
         let prompt = if prompt.trim().is_empty() { title } else { prompt };
         let mode = how.mode.as_deref().and_then(Mode::parse);
         let model = how.model.as_deref().filter(|m| agent.models.iter().any(|x| x.id == *m)).map(str::to_string).unwrap_or_else(|| agent.default_model.clone());

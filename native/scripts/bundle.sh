@@ -61,8 +61,6 @@ PLIST
 # hash, so every update looks like a new app.) The certificate is
 # self-signed; its private key would be the BILLABLE_SIGNING_P12 secret.
 # Without that secret the app is signed ad-hoc, as before.
-SIGN_SHA1=${BILLABLE_SIGNING_SHA1:-2B934FC722652D3B5CE2B88A853652358B9321B4}
-REQUIREMENT="designated => identifier \"com.billable.app\" and certificate leaf = H\"$SIGN_SHA1\""
 if [[ -n "${BILLABLE_SIGNING_P12:-}" ]]; then
   KC_DIR=$(mktemp -d)
   KC="$KC_DIR/billable-signing.keychain-db"
@@ -71,9 +69,14 @@ if [[ -n "${BILLABLE_SIGNING_P12:-}" ]]; then
   security set-keychain-settings -lut 3600 "$KC"
   security unlock-keychain -p "$KC_PW" "$KC"
   printf '%s' "$BILLABLE_SIGNING_P12" | base64 --decode > "$KC_DIR/signing.p12"
-  security import "$KC_DIR/signing.p12" -k "$KC" -P "${BILLABLE_SIGNING_PASSWORD:-}" -T /usr/bin/codesign >/dev/null
+  security import "$KC_DIR/signing.p12" -k "$KC" -P "${BILLABLE_SIGNING_PASSWORD:-billable}" -T /usr/bin/codesign >/dev/null
   rm -f "$KC_DIR/signing.p12"
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PW" "$KC" >/dev/null
+  # The certificate's own hash, unless given: every build signed with it
+  # carries the same requirement.
+  SIGN_SHA1=${BILLABLE_SIGNING_SHA1:-$(security find-certificate -a -Z "$KC" | awk '/SHA-1 hash:/ {print $3; exit}')}
+  [[ -n "$SIGN_SHA1" ]] || { echo "No certificate in BILLABLE_SIGNING_P12." >&2; exit 1; }
+  REQUIREMENT="designated => identifier \"com.billable.app\" and certificate leaf = H\"$SIGN_SHA1\""
   OLD_KCS=$(security list-keychains -d user | tr -d '"')
   # shellcheck disable=SC2086
   security list-keychains -d user -s "$KC" $OLD_KCS

@@ -21,14 +21,14 @@
 //! or `codex`, because the person asked for them by text.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,15 @@ const DEFAULT_POLL: u64 = 15;
 const WATCH: Duration = Duration::from_secs(1);
 /// While texting is off in FeedHQ, ask now and then whether it's on.
 const OFF_POLL: u64 = 60;
+/// What a start that timed out says: the job may have begun after all, so
+/// it isn't tried again.
+pub const NO_ANSWER: &str = "Billable's agents didn't answer.";
+/// A start that failed is tried this many times in all, this far apart.
+const START_TRIES: u32 = 3;
+#[cfg(not(test))]
+const START_RETRY: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const START_RETRY: Duration = Duration::from_millis(300);
 pub const FULL_DISK: &str = "Billable can't read Messages. Turn on Full Disk Access for Billable in System Settings, Privacy & Security.";
 
 pub struct TextLink {
@@ -285,7 +294,7 @@ struct Run {
     status: Arc<Mutex<TextStatus>>,
     say: Arc<Mutex<Option<bool>>>,
     poke: Arc<AtomicBool>,
-    /// Where files are saved before Messages sends them (~/FeedHQ/Sent).
+    /// Where files are saved before Messages sends them (~/Pictures/FeedHQ).
     files_dir: PathBuf,
 }
 
@@ -295,7 +304,9 @@ fn sent_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("BILLABLE_TEXT_FILES") {
         return PathBuf::from(dir);
     }
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("FeedHQ/Sent")
+    // Messages is sandboxed: a file sent from outside the folders it may
+    // read (Pictures is one) goes as an empty bubble or not at all.
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Pictures/FeedHQ")
 }
 
 /// Drop sent files after a day (Messages keeps its own copy).
@@ -318,12 +329,19 @@ impl Run {
             .build()
             .into();
         let mut saved = load(&self.state_file);
+        // The texting Mac stays awake (the display may sleep), so texts
+        // never wait for someone to wake it.
+        let mut keeper = crate::keeper::Keeper::default();
         let mut enabled = false;
         let mut sent_report: Vec<Value> = Vec::new();
         let mut started_report: Vec<Value> = Vec::new();
         // Outbound ids already sent (or tried): FeedHQ may hand one out again before it hears.
         let mut done_out: HashSet<String> = HashSet::new();
         let mut done_starts: HashSet<String> = HashSet::new();
+        // Starts that failed: tries so far, when to try again, and why.
+        let mut start_retry: HashMap<String, (u32, Instant, String)> = HashMap::new();
+        // Starts given up on, told to FeedHQ once with the reason.
+        let mut start_errors: Vec<Value> = Vec::new();
         let mut done_taps: HashSet<String> = HashSet::new();
         // How the last tapback went, told to FeedHQ ("ok", "needs_accessibility", "unavailable").
         let mut tapbacks: Option<&'static str> = None;
@@ -386,6 +404,9 @@ impl Run {
             if let Some(need) = problem.as_deref().or(last_problem.as_deref()).and_then(needs) {
                 body["needs"] = json!(need);
             }
+            if !start_errors.is_empty() {
+                body["startErrors"] = json!(start_errors);
+            }
             body["texting"] = json!(if saved.off { "off" } else if claim { "claim" } else { "auto" });
             let res = http
                 .post(format!("{}/api/bots/texts", self.origin))
@@ -417,6 +438,7 @@ impl Run {
             // FeedHQ has what was sent: start over.
             sent_report.clear();
             started_report.clear();
+            start_errors.clear();
             if newest != saved.after {
                 saved.after = newest;
                 save(&self.state_file, &saved);
@@ -429,6 +451,7 @@ impl Run {
             if !here {
                 enabled = false;
             }
+            keeper.set(enabled);
             let handle = reply.get("handle").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()).map(str::to_string);
             if handle.is_some() && handle != saved.handle {
                 saved.handle = handle;
@@ -517,7 +540,7 @@ impl Run {
             }
             for job in handed("starts") {
                 let Some(id) = job.get("messageId").and_then(Value::as_str) else { continue };
-                if !done_starts.insert(id.to_string()) {
+                if done_starts.contains(id) || start_retry.get(id).is_some_and(|(_, at, _)| Instant::now() < *at) {
                     continue;
                 }
                 let title = job.get("title").and_then(Value::as_str).unwrap_or("");
@@ -530,9 +553,34 @@ impl Run {
                     folder: job.get("folder").and_then(Value::as_str).map(str::to_string),
                 };
                 match self.engine.start_job(title, prompt, &how) {
-                    Ok(chat) => started_report.push(json!({ "messageId": id, "jobRef": chat })),
-                    Err(e) => problem = Some(e),
+                    Ok(chat) => {
+                        done_starts.insert(id.to_string());
+                        start_retry.remove(id);
+                        started_report.push(json!({ "messageId": id, "jobRef": chat }));
+                    }
+                    Err(e) => {
+                        let tries = start_retry.get(id).map_or(0, |(n, _, _)| *n) + 1;
+                        eprintln!("texting: couldn't start {id} (try {tries}): {}", clip(&e, 300));
+                        if e == NO_ANSWER {
+                            // It may have begun after all: say so, without a chat to point to.
+                            done_starts.insert(id.to_string());
+                            start_retry.remove(id);
+                            started_report.push(json!({ "messageId": id }));
+                        } else if tries >= START_TRIES {
+                            done_starts.insert(id.to_string());
+                            start_retry.remove(id);
+                            start_errors.push(json!({ "messageId": id, "error": clip(&e, 500) }));
+                        } else {
+                            start_retry.insert(id.to_string(), (tries, Instant::now() + START_RETRY, e.clone()));
+                        }
+                        // The first reason this time round is the one shown.
+                        problem = problem.or(Some(e));
+                    }
                 }
+            }
+            // A job still waiting to start says why until it starts or is given up.
+            if problem.is_none() {
+                problem = start_retry.values().next().map(|(_, _, e)| e.clone());
             }
             if problem.is_none() && tapbacks == Some("needs_accessibility") {
                 problem = Some(ACCESSIBILITY.to_string());
@@ -550,7 +598,7 @@ impl Run {
             });
             // Report what was just sent straight away; otherwise wait,
             // looking at Messages every second for a new text to pass on.
-            let wait = if !sent_report.is_empty() || !started_report.is_empty() {
+            let wait = if !sent_report.is_empty() || !started_report.is_empty() || !start_errors.is_empty() {
                 1
             } else if enabled {
                 reply.get("nextPollSeconds").and_then(Value::as_u64).unwrap_or(DEFAULT_POLL).clamp(1, 300)
@@ -721,30 +769,26 @@ impl Default for MacMessages {
 
 impl Messages for MacMessages {
     fn send_file(&mut self, handle: &str, path: &Path) -> Result<(), String> {
-        // The path and handle go in as arguments, never into the script.
-        let script = [
-            "on run argv",
-            "set f to POSIX file (item 1 of argv)",
-            "tell application \"Messages\"",
-            "set svc to 1st account whose service type = iMessage",
-            "send f to participant (item 2 of argv) of svc",
-            "end tell",
-            "end run",
-        ];
-        let mut cmd = Command::new("/usr/bin/osascript");
-        for line in script {
-            cmd.arg("-e").arg(line);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // Sent counts only once Messages has the file in a message of its
+        // own: `send` returns fine even when it drops it.
+        let mut why = format!("Messages didn't send {name}.");
+        for _ in 0..2 {
+            let top = top_row(&self.db).ok_or_else(|| FULL_DISK.to_string())?;
+            osa_send_file(handle, path)?;
+            let began = std::time::Instant::now();
+            while began.elapsed() < FILE_LANDS {
+                match file_landed(&self.db, top, &name) {
+                    Some(Ok(())) => return Ok(()),
+                    Some(Err(code)) => {
+                        why = format!("Messages couldn't send {name} (error {code}).");
+                        break;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(500)),
+                }
+            }
         }
-        let out = cmd.arg(path).arg(handle).output().map_err(|e| format!("Couldn't run Messages: {e}"))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(if err.contains("-1743") || err.contains("Not authorized") {
-            "Billable isn't allowed to control Messages. Allow it in System Settings, Privacy & Security, Automation.".into()
-        } else {
-            format!("Messages couldn't send the file: {}", clip(err.trim(), 300))
-        })
+        Err(why)
     }
 
     fn tapback(&mut self, row: i64, kind: &str) -> Result<(), Tapback> {
@@ -866,6 +910,68 @@ pub fn tapback_landed(db: &Path, guid: &str, kind: &str, after: i64) -> bool {
     )
     .map(|n| n > 0)
     .unwrap_or(false)
+}
+
+/// How long a sent file has to show up in Messages' database.
+const FILE_LANDS: Duration = Duration::from_secs(20);
+
+fn osa_send_file(handle: &str, path: &Path) -> Result<(), String> {
+    // The path and handle go in as arguments, never into the script.
+    let script = [
+        "on run argv",
+        "set f to POSIX file (item 1 of argv)",
+        "tell application \"Messages\"",
+        "set svc to 1st account whose service type = iMessage",
+        "send f to participant (item 2 of argv) of svc",
+        "end tell",
+        "end run",
+    ];
+    let mut cmd = Command::new("/usr/bin/osascript");
+    for line in script {
+        cmd.arg("-e").arg(line);
+    }
+    let out = cmd.arg(path).arg(handle).output().map_err(|e| format!("Couldn't run Messages: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(if err.contains("-1743") || err.contains("Not authorized") {
+        "Billable isn't allowed to control Messages. Allow it in System Settings, Privacy & Security, Automation.".into()
+    } else {
+        format!("Messages couldn't send the file: {}", clip(err.trim(), 300))
+    })
+}
+
+/// The newest message row in Messages' database.
+pub fn top_row(db: &Path) -> Option<i64> {
+    use rusqlite::{Connection, OpenFlags};
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).ok()
+}
+
+/// Whether a file called `name` went out from this Mac after row `after`:
+/// None while there's no such message yet, Err with Messages' error code
+/// when it failed (the message's error, or a failed transfer).
+pub fn file_landed(db: &Path, after: i64, name: &str) -> Option<Result<(), i64>> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let (error, state): (i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(m.error, 0), COALESCE(a.transfer_state, 0) FROM message m \
+             JOIN message_attachment_join j ON j.message_id = m.ROWID JOIN attachment a ON a.ROWID = j.attachment_id \
+             WHERE m.ROWID > ?1 AND m.is_from_me = 1 AND a.transfer_name = ?2 ORDER BY m.ROWID DESC LIMIT 1",
+            rusqlite::params![after, name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()??;
+    Some(if error != 0 {
+        Err(error)
+    } else if state == 6 {
+        Err(-6)
+    } else {
+        Ok(())
+    })
 }
 
 pub fn read_chat_db(db: &Path, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
@@ -1097,6 +1203,40 @@ mod tests {
     }
 
     #[test]
+    fn a_sent_file_counts_once_messages_has_it() {
+        let dir = std::env::temp_dir().join(format!("billable-texting-landed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chat.db");
+        add(&db, "CREATE TABLE message (ROWID INTEGER PRIMARY KEY, is_from_me INTEGER, error INTEGER);
+                  CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, transfer_name TEXT, transfer_state INTEGER);
+                  CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+                  INSERT INTO message VALUES (1, 1, 0); INSERT INTO attachment VALUES (1, '01-01.png', 5);
+                  INSERT INTO message_attachment_join VALUES (1, 1);");
+        let top = top_row(&db).unwrap();
+        assert_eq!(top, 1);
+        // An older send of the same name doesn't count.
+        assert_eq!(file_landed(&db, top, "01-01.png"), None);
+        // Messages took it (still uploading is fine).
+        add(&db, "INSERT INTO message VALUES (2, 1, 0); INSERT INTO attachment VALUES (2, '01-01.png', 1);
+                  INSERT INTO message_attachment_join VALUES (2, 2);");
+        assert_eq!(file_landed(&db, top, "01-01.png"), Some(Ok(())));
+        // A text from the person with that name isn't ours.
+        assert_eq!(file_landed(&db, top, "02-x.png"), None);
+        add(&db, "INSERT INTO message VALUES (3, 0, 0); INSERT INTO attachment VALUES (3, '02-x.png', 5);
+                  INSERT INTO message_attachment_join VALUES (3, 3);");
+        assert_eq!(file_landed(&db, top, "02-x.png"), None);
+        // Failed: the message's error, or a failed transfer.
+        add(&db, "INSERT INTO message VALUES (4, 1, 22); INSERT INTO attachment VALUES (4, '03-y.png', 0);
+                  INSERT INTO message_attachment_join VALUES (4, 4);
+                  INSERT INTO message VALUES (5, 1, 0); INSERT INTO attachment VALUES (5, '04-z.pdf', 6);
+                  INSERT INTO message_attachment_join VALUES (5, 5);");
+        assert_eq!(file_landed(&db, top, "03-y.png"), Some(Err(22)));
+        assert_eq!(file_landed(&db, top, "04-z.pdf"), Some(Err(-6)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reads_only_the_persons_new_texts() {
         let dir = std::env::temp_dir().join(format!("billable-texting-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1286,6 +1426,77 @@ mod tests {
         assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
         // An errand: Chrome on, in the mode FeedHQ asked for.
         assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()), kind: Some("make".into()), model: Some("sonnet".into()), folder: Some("beach-carousel".into()) }]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fails each start the given number of times, then starts it.
+    struct FlakyEngine(Mutex<Vec<String>>, Mutex<HashMap<String, Vec<Result<String, String>>>>);
+
+    impl TextEngine for FlakyEngine {
+        fn start_job(&self, title: &str, _prompt: &str, _how: &JobHow) -> Result<String, String> {
+            self.0.lock().unwrap().push(title.into());
+            self.1.lock().unwrap().get_mut(title).and_then(|l| (!l.is_empty()).then(|| l.remove(0))).unwrap_or_else(|| Ok(format!("t_{title}")))
+        }
+    }
+
+    #[test]
+    fn tries_a_failed_start_again_but_not_one_that_timed_out() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let b = bodies.clone();
+        std::thread::spawn(move || {
+            for (n, s) in l.incoming().enumerate() {
+                let s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                let Ok(Some(req)) = read_request(&mut r) else { continue };
+                b.lock().unwrap().push(serde_json::from_slice(&req.body).unwrap());
+                if n >= 14 {
+                    write_response(&mut w, 401, &[], b"{}", false).unwrap();
+                    continue;
+                }
+                // FeedHQ hands both out on every check-in until it hears.
+                let reply = json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[],"nextPollSeconds":1,"starts":[
+                    {"messageId":"00000000-0000-0000-0000-0000000000a1","title":"dog","prompt":"A picture of a dog","kind":"make"},
+                    {"messageId":"00000000-0000-0000-0000-0000000000a2","title":"slow","prompt":"Slow"},
+                    {"messageId":"00000000-0000-0000-0000-0000000000a3","title":"never","prompt":"Never"}]});
+                write_response(&mut w, 200, &[("Content-Type", "application/json")], reply.to_string().as_bytes(), false).unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("billable-texting-retry-{}", std::process::id()));
+        let no = |e: &str| Err::<String, String>(e.to_string());
+        let plan = HashMap::from([
+            ("dog".to_string(), vec![no("Claude Code isn't signed in on this Mac."), no("Claude Code isn't signed in on this Mac.")]),
+            ("slow".to_string(), vec![no(NO_ANSWER)]),
+            ("never".to_string(), vec![no("x"), no("x"), no("x"), no("x")]),
+        ]);
+        let engine = Arc::new(FlakyEngine(Mutex::default(), Mutex::new(plan)));
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::default();
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: Arc::default(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), None);
+        let began = Instant::now();
+        while !link.status().refused && began.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(link.status().refused);
+        let calls = engine.0.lock().unwrap().clone();
+        let count = |t: &str| calls.iter().filter(|c| *c == t).count();
+        // Failed twice, started on the third try, then left alone.
+        assert_eq!(count("dog"), 3);
+        // Timed out: it may have begun, so it isn't tried again.
+        assert_eq!(count("slow"), 1);
+        // Three tries in all, then it gives up.
+        assert_eq!(count("never"), 3);
+        let bodies = bodies.lock().unwrap();
+        let started: Vec<&Value> = bodies.iter().flat_map(|b| b["started"].as_array().unwrap().iter()).collect();
+        // The timed-out one is reported without a chat, so FeedHQ stops handing it out.
+        assert_eq!(started, vec![&json!({"messageId":"00000000-0000-0000-0000-0000000000a2"}), &json!({"messageId":"00000000-0000-0000-0000-0000000000a1","jobRef":"t_dog"})]);
+        // The one given up on goes up once, with its reason.
+        let errors: Vec<&Value> = bodies.iter().filter_map(|b| b.get("startErrors")).flat_map(|e| e.as_array().unwrap().iter()).collect();
+        assert_eq!(errors, vec![&json!({"messageId":"00000000-0000-0000-0000-0000000000a3","error":"x"})]);
+        // While a start waits for another try, the check-in says why.
+        assert!(bodies[1]["problem"].is_string());
+        assert!(bodies.iter().any(|b| b["problem"] == "Claude Code isn't signed in on this Mac."));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
