@@ -46,6 +46,38 @@ pub struct JobHow {
     pub browser: bool,
     /// The chat's permission mode ("ask", "edits", "trusted", "auto").
     pub mode: Option<String>,
+    /// "make": a job that makes something (images, documents) in its own
+    /// fresh folder, ~/FeedHQ/Made/<folder>.
+    pub kind: Option<String>,
+    /// The model to use ("opus", "sonnet"); the agent's default otherwise.
+    pub model: Option<String>,
+    /// A short name for a make job's folder.
+    pub folder: Option<String>,
+}
+
+/// A folder under `base` named for `slug` that doesn't exist yet
+/// ("carousel", then "carousel-2", …).
+pub fn fresh_folder(base: &Path, slug: &str) -> PathBuf {
+    let slug: String = slug.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).take(60).collect();
+    let slug = slug.trim_matches('-').to_string();
+    let slug = if slug.is_empty() { "made".to_string() } else { slug };
+    let mut dir = base.join(&slug);
+    let mut n = 2;
+    while dir.exists() {
+        dir = base.join(format!("{slug}-{n}"));
+        n += 1;
+    }
+    dir
+}
+
+/// At most this many files go with one text.
+const MAX_FILES: usize = 10;
+
+/// A file name safe to save under: letters, digits, '.', '-' and '_'.
+pub fn safe_name(name: &str) -> String {
+    let s: String = name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' }).take(80).collect();
+    let s = s.trim_start_matches('.').to_string();
+    if s.is_empty() { "file".into() } else { s }
 }
 
 /// Where texts come from and go: Messages on this Mac (or a fake in tests).
@@ -56,6 +88,10 @@ pub trait Messages: Send + 'static {
     /// so switching texting on never sends old texts.
     fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String>;
     fn send(&mut self, handle: &str, body: &str) -> Result<(), String>;
+    /// Send the file at `path` as an attachment.
+    fn send_file(&mut self, _handle: &str, _path: &Path) -> Result<(), String> {
+        Err("This Mac can't send files by text.".into())
+    }
     /// Put a real tapback (`love`, `like`, `dislike`, `laugh`, `emphasize`
     /// or `question`) on the text at row `row`.
     fn tapback(&mut self, _row: i64, _kind: &str) -> Result<(), Tapback> {
@@ -179,6 +215,7 @@ impl TextLink {
             status: status.clone(),
             say: say.clone(),
             poke: poke.clone(),
+            files_dir: sent_dir(),
         };
         std::thread::Builder::new().name("billable-texting".into()).spawn(move || run.go()).ok();
         TextLink { stop, status, say, poke }
@@ -223,6 +260,28 @@ struct Run {
     status: Arc<Mutex<TextStatus>>,
     say: Arc<Mutex<Option<bool>>>,
     poke: Arc<AtomicBool>,
+    /// Where files are saved before Messages sends them (~/FeedHQ/Sent).
+    files_dir: PathBuf,
+}
+
+/// Where files to text are saved. Messages reads them from there, so a
+/// folder in the person's home, not a temporary one.
+fn sent_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BILLABLE_TEXT_FILES") {
+        return PathBuf::from(dir);
+    }
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("FeedHQ/Sent")
+}
+
+/// Drop sent files after a day (Messages keeps its own copy).
+fn prune_sent(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
+        if old && e.path().is_dir() {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 impl Run {
@@ -411,8 +470,13 @@ impl Run {
                 }
                 // `to`: a guest's reply goes to the guest.
                 let to = out.get("to").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| saved.handle.clone());
+                let files: Vec<(String, String)> = out
+                    .get("attachments")
+                    .and_then(Value::as_array)
+                    .map(|list| list.iter().take(MAX_FILES).filter_map(|f| Some((f.get("url")?.as_str()?.to_string(), f.get("name").and_then(Value::as_str).unwrap_or("file").to_string()))).collect())
+                    .unwrap_or_default();
                 let result = match (&to, enabled) {
-                    (Some(h), true) => self.messages.send(h, text),
+                    (Some(h), true) => self.send_out(h, text, id, &files),
                     _ => Err("Texting is off.".to_string()),
                 };
                 if let Err(e) = &result {
@@ -433,6 +497,9 @@ impl Run {
                 let how = JobHow {
                     browser: job.get("browser").and_then(Value::as_bool).unwrap_or(false),
                     mode: job.get("mode").and_then(Value::as_str).map(str::to_string),
+                    kind: job.get("kind").and_then(Value::as_str).map(str::to_string),
+                    model: job.get("model").and_then(Value::as_str).map(str::to_string),
+                    folder: job.get("folder").and_then(Value::as_str).map(str::to_string),
                 };
                 match self.engine.start_job(title, prompt, &how) {
                     Ok(chat) => started_report.push(json!({ "messageId": id, "jobRef": chat })),
@@ -468,6 +535,29 @@ impl Run {
             };
             self.nap_watching(Duration::from_secs(wait), watch);
         }
+    }
+
+    /// One outbound text: its words (when there are any), then each file in
+    /// order. Ok only once every part went.
+    fn send_out(&mut self, to: &str, text: &str, id: &str, files: &[(String, String)]) -> Result<(), String> {
+        if files.is_empty() || !text.trim().is_empty() {
+            self.messages.send(to, text)?;
+        }
+        if files.is_empty() {
+            return Ok(());
+        }
+        let dir = self.files_dir.join(safe_name(id));
+        prune_sent(&self.files_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't save the files to send ({e})."))?;
+        for (n, (url, name)) in files.iter().enumerate() {
+            if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1")) {
+                return Err(format!("{name} isn't a link Billable can fetch."));
+            }
+            let path = dir.join(format!("{:02}-{}", n + 1, safe_name(name)));
+            crate::attachments::download(url, &path)?;
+            self.messages.send_file(to, &path)?;
+        }
+        Ok(())
     }
 
     fn set(&self, f: impl FnOnce(&mut TextStatus)) {
@@ -602,6 +692,33 @@ impl Default for MacMessages {
 }
 
 impl Messages for MacMessages {
+    fn send_file(&mut self, handle: &str, path: &Path) -> Result<(), String> {
+        // The path and handle go in as arguments, never into the script.
+        let script = [
+            "on run argv",
+            "set f to POSIX file (item 1 of argv)",
+            "tell application \"Messages\"",
+            "set svc to 1st account whose service type = iMessage",
+            "send f to participant (item 2 of argv) of svc",
+            "end tell",
+            "end run",
+        ];
+        let mut cmd = Command::new("/usr/bin/osascript");
+        for line in script {
+            cmd.arg("-e").arg(line);
+        }
+        let out = cmd.arg(path).arg(handle).output().map_err(|e| format!("Couldn't run Messages: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(if err.contains("-1743") || err.contains("Not authorized") {
+            "Billable isn't allowed to control Messages. Allow it in System Settings, Privacy & Security, Automation.".into()
+        } else {
+            format!("Messages couldn't send the file: {}", clip(err.trim(), 300))
+        })
+    }
+
     fn tapback(&mut self, row: i64, kind: &str) -> Result<(), Tapback> {
         let key = tapback_key(kind).ok_or(Tapback::Unavailable)?;
         let (guid, handle, top) = tapback_target(&self.db, row).ok_or(Tapback::Unavailable)?;
@@ -850,8 +967,14 @@ mod tests {
         inbox: Arc<Mutex<Vec<Inbound>>>,
         sent: Arc<Mutex<Vec<(String, String)>>>,
         taps: Arc<Mutex<Vec<(i64, String)>>>,
+        files: Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
     }
     impl Messages for FakeMessages {
+        fn send_file(&mut self, handle: &str, path: &Path) -> Result<(), String> {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            self.files.lock().unwrap().push((handle.into(), name, std::fs::read(path).unwrap()));
+            Ok(())
+        }
         fn tapback(&mut self, row: i64, kind: &str) -> Result<(), Tapback> {
             self.taps.lock().unwrap().push((row, kind.into()));
             Ok(())
@@ -900,7 +1023,7 @@ mod tests {
                     1 => {
                         // The person texts after texting was switched on.
                         ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new() });
-                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto"}],"nextPollSeconds":5})
+                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto","kind":"make","model":"sonnet","folder":"beach-carousel"}],"nextPollSeconds":5})
                     }
                     2 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[],"nextPollSeconds":5}),
                     _ => {
@@ -914,7 +1037,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("billable-texting-run-{}", std::process::id()));
         let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let engine = Arc::new(FakeEngine(Mutex::default(), Mutex::default()));
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
         let began = Instant::now();
         while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(50));
@@ -937,7 +1060,7 @@ mod tests {
         assert_eq!(bodies[3]["inbound"], json!([]));
         assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
         // An errand: Chrome on, in the mode FeedHQ asked for.
-        assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()) }]);
+        assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()), kind: Some("make".into()), model: Some("sonnet".into()), folder: Some("beach-carousel".into()) }]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -947,19 +1070,34 @@ mod tests {
         let origin = format!("http://{}", l.local_addr().unwrap());
         let bodies: Arc<Mutex<Vec<(Instant, Value)>>> = Arc::default();
         let b = bodies.clone();
+        let files_at = origin.clone();
         std::thread::spawn(move || {
-            for (n, s) in l.incoming().enumerate() {
+            let mut n = 0;
+            for s in l.incoming() {
                 let s = s.unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut w = s;
                 let Ok(Some(req)) = read_request(&mut r) else { continue };
+                // The pictures to text back.
+                if let Some(name) = req.path.strip_prefix("/files/") {
+                    write_response(&mut w, 200, &[("Content-Type", "image/png")], format!("png:{name}").as_bytes(), false).unwrap();
+                    continue;
+                }
+                n += 1;
+                let n = n - 1;
                 b.lock().unwrap().push((Instant::now(), serde_json::from_slice(&req.body).unwrap()));
                 let reply = match n {
                     // A long wait: a new text must not wait for it.
                     0 => json!({"ok":true,"enabled":true,"handle":"+15551234567","guests":[{"handle":"+15550001111","variants":["555-000-1111"]}],"outbound":[],"starts":[],"nextPollSeconds":120}),
                     1 => json!({"ok":true,"enabled":true,"handle":"+15551234567",
                         "reactions":[{"externalId":"11","tapback":"love"},{"externalId":"11","tapback":"love"},{"externalId":"11","tapback":"wave"}],
-                        "outbound":[{"id":"00000000-0000-0000-0000-000000000002","body":"Hi Sam","to":"+15550001111"}],"starts":[],"nextPollSeconds":120}),
+                        "outbound":[
+                            {"id":"00000000-0000-0000-0000-000000000002","body":"Hi Sam","to":"+15550001111"},
+                            {"id":"00000000-0000-0000-0000-000000000003","body":"","attachments":[
+                                {"url":format!("{files_at}/files/1"),"name":"Slide 1.png","mime":"image/png"},
+                                {"url":format!("{files_at}/files/2"),"name":"../slide 2.png","mime":"image/png"},
+                                {"url":"ftp://nope/3","name":"bad","mime":"image/png"}]}],
+                        "starts":[],"nextPollSeconds":120}),
                     _ => {
                         write_response(&mut w, 401, &[], b"{}", false).unwrap();
                         continue;
@@ -973,7 +1111,9 @@ mod tests {
         let state = dir.join("texting.json");
         let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new() }]));
         let (sent, taps): (Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Vec<(i64, String)>>>) = Default::default();
-        let messages = FakeMessages { inbox: inbox.clone(), sent: sent.clone(), taps: taps.clone() };
+        let files: Arc<Mutex<Vec<(String, String, Vec<u8>)>>> = Arc::default();
+        let messages = FakeMessages { inbox: inbox.clone(), sent: sent.clone(), taps: taps.clone(), files: files.clone() };
+        std::env::set_var("BILLABLE_TEXT_FILES", dir.join("sent"));
         let link = TextLink::start_with(Arc::new(FakeEngine(Mutex::default(), Mutex::default())), Box::new(messages), &origin, "bhq_test", state.clone(), None);
         let began = Instant::now();
         while bodies.lock().unwrap().is_empty() && began.elapsed() < Duration::from_secs(10) {
@@ -995,6 +1135,15 @@ mod tests {
         assert_eq!(*taps.lock().unwrap(), vec![(11, "love".to_string())]);
         assert_eq!(*sent.lock().unwrap(), vec![("+15550001111".to_string(), "Hi Sam".to_string())]);
         assert_eq!(bodies[2].1["tapbacks"], "ok");
+        // Pictures go as files, in order, with no empty text before them;
+        // the bad link fails the item.
+        assert_eq!(
+            files.lock().unwrap().iter().map(|(h, n, b)| (h.as_str(), n.as_str(), String::from_utf8_lossy(b).to_string())).collect::<Vec<_>>(),
+            vec![("+15551234567", "01-Slide_1.png", "png:1".to_string()), ("+15551234567", "02-_slide_2.png", "png:2".to_string())]
+        );
+        let reported = bodies[2].1["sent"].as_array().unwrap();
+        assert_eq!(reported[0], json!({"id":"00000000-0000-0000-0000-000000000002","ok":true}));
+        assert_eq!(reported[1]["ok"], false);
         // Guests are kept, so their texts are read after a restart too.
         assert_eq!(load(&state).senders(), vec!["+15551234567", "+15550001111", "555-000-1111"]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1030,6 +1179,13 @@ mod tests {
         assert!(!tapback_landed(&db, "G1", "love", 3));
         assert_eq!(tapback_key("question"), Some("6"));
         assert_eq!(tapback_key("wave"), None);
+        assert_eq!(safe_name("../My Slide.png"), "_My_Slide.png");
+        assert_eq!(safe_name(""), "file");
+        let base = dir.join("made");
+        assert_eq!(fresh_folder(&base, "Beach Carousel!"), base.join("beach-carousel"));
+        std::fs::create_dir_all(base.join("beach-carousel")).unwrap();
+        assert_eq!(fresh_folder(&base, "beach-carousel"), base.join("beach-carousel-2"));
+        assert_eq!(fresh_folder(&base, "../.."), base.join("made"));
         assert_eq!(needs(FULL_DISK), Some("full_disk_access"));
         assert_eq!(needs(ACCESSIBILITY), Some("accessibility"));
         assert_eq!(needs("Messages couldn't send it: timeout"), None);
@@ -1076,7 +1232,7 @@ mod tests {
             }
             assert!(f(&link.status()), "{:?}", link.status());
         };
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", state.clone(), None);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", state.clone(), None);
         wait(&link, &|s| !s.here);
         assert_eq!(link.status().elsewhere.as_deref(), Some("Mac mini"));
         assert!(!link.status().enabled);
@@ -1095,7 +1251,7 @@ mod tests {
             assert_eq!(all[n - 1]["texting"], "off");
         }
         drop(link);
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", state, None);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", state, None);
         assert!(link.status().off);
         let began = Instant::now();
         while bodies.lock().unwrap().len() <= n && began.elapsed() < Duration::from_secs(20) {
