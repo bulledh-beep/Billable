@@ -10,7 +10,16 @@
 //! passed on (services/agents.rs).
 
 use std::cell::RefCell;
+use std::ptr::NonNull;
 use std::rc::Rc;
+
+use block2::RcBlock;
+use objc2::{rc::Retained, runtime::AnyObject, Message};
+use objc2_foundation::{
+    NSArray, NSCopying, NSDictionary, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieMaximumAge, NSHTTPCookieName, NSHTTPCookiePath,
+    NSHTTPCookieSecure, NSHTTPCookieValue, NSString,
+};
+use objc2_web_kit::WKHTTPCookieStore;
 
 use gpui::{
     div, img, prelude::*, px, App, Context, IntoElement, MouseButton, ParentElement, Render, Styled, Window,
@@ -27,7 +36,13 @@ use crate::{
     theme::{inset, rgba4, shadow, theme},
 };
 
-pub const DEFAULT_URL: &str = "https://content-hq-live.vercel.app";
+pub const DEFAULT_URL: &str = "https://feedhq.app";
+/// FeedHQ's first address. It still shows FeedHQ to Billable windows that
+/// were signed in there and sends everyone else on to feedhq.app, so a new
+/// window would be sent away before it could mark itself as Billable's.
+const OLD_HOST: &str = "content-hq-live.vercel.app";
+/// FeedHQ's addresses. They're one site: the window may move between them.
+const FEEDHQ_HOSTS: [&str; 3] = ["feedhq.app", "www.feedhq.app", OLD_HOST];
 /// FeedHQ's own cookie store (Electron's `persist:contenthq` partition).
 const DATA_STORE: [u8; 16] = *b"billable-chq-v1\0";
 /// Google says "this browser may not be secure" to embedded views; a plain
@@ -51,6 +66,46 @@ fn hostname(host: &str) -> &str {
     host.split(':').next().unwrap_or(host)
 }
 
+fn is_feedhq_host(host: &str) -> bool {
+    FEEDHQ_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// The same FeedHQ: the same address, or two of FeedHQ's own.
+fn same_site(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || (is_feedhq_host(a) && is_feedhq_host(b))
+}
+
+/// The origins that are FeedHQ for this home address: its own, and every
+/// FeedHQ address when it's one of them.
+pub fn site_origins(home: &str) -> Vec<String> {
+    let Some(own) = billable_agents::util::origin_of(home) else { return Vec::new() };
+    let mut origins = vec![own];
+    if host_of(home).is_some_and(is_feedhq_host) {
+        for h in FEEDHQ_HOSTS {
+            let o = format!("https://{h}");
+            if !origins.contains(&o) {
+                origins.push(o);
+            }
+        }
+    }
+    origins
+}
+
+/// `url` is a FeedHQ page (not its Supabase sign-in, nor anything else).
+pub fn on_site(url: &str, home: &str) -> bool {
+    billable_agents::util::origin_of(url).is_some_and(|o| site_origins(home).contains(&o))
+}
+
+/// Where FeedHQ is open: the origin the window is on, if that's FeedHQ,
+/// else the address from Settings. A sign-in has to finish where it began.
+pub fn site_url(cx: &App) -> String {
+    let home = home_url(cx);
+    page_url()
+        .filter(|page| on_site(page, &home))
+        .and_then(|page| billable_agents::util::origin_of(&page))
+        .unwrap_or(home)
+}
+
 /// FeedHQ itself and its Supabase backend (isAllowedContentUrl).
 fn allowed(url: &str, home: &str) -> bool {
     let local = url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1");
@@ -58,7 +113,34 @@ fn allowed(url: &str, home: &str) -> bool {
         return url == "about:blank";
     }
     let (Some(h), Some(home_h)) = (host_of(url), host_of(home)) else { return false };
-    h == home_h || hostname(h).ends_with(".supabase.co")
+    same_site(h, home_h) || hostname(h).ends_with(".supabase.co")
+}
+
+/// The cookies that tell FeedHQ it's inside Billable (it then shows its
+/// switch back to Billable and hands Google sign-in back to the window).
+fn shell_cookies() -> Vec<(&'static str, String)> {
+    vec![("billable_shell", "1".to_string())]
+}
+
+const SHELL_COOKIE_MAX_AGE: u32 = 31_536_000;
+
+/// Sets [`shell_cookies`] as each FeedHQ page starts.
+fn shell_cookie_script(origins: &[String], cookies: &[(&str, String)]) -> String {
+    let sets: Vec<String> = cookies
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "document.cookie={}+'='+encodeURIComponent({})+'; path=/; max-age={SHELL_COOKIE_MAX_AGE}; samesite=lax'+s",
+                serde_json::to_string(name).unwrap_or_default(),
+                serde_json::to_string(value).unwrap_or_default()
+            )
+        })
+        .collect();
+    format!(
+        "try{{if({}.includes(location.origin)){{var s=location.protocol==='https:'?'; secure':'';{}}}}}catch(e){{}}",
+        serde_json::to_string(origins).unwrap_or_else(|_| "[]".into()),
+        sets.join(";")
+    )
 }
 
 /// Google's sign-in pages, which open in the Mac's browser (isGoogleSignInHost).
@@ -90,6 +172,8 @@ thread_local! {
     static VIEW: RefCell<Option<std::mem::ManuallyDrop<Rc<WebView>>>> = const { RefCell::new(None) };
     /// The first page has loaded, so the view covers the placeholder for good.
     static LOADED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The first page has been asked for (after the cookies are ready).
+    static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Take `billable://` links the page tried to open (connect links are only
@@ -107,8 +191,9 @@ pub fn load(url: &str) {
     });
 }
 
+/// The view is up and has started loading FeedHQ.
 pub fn view_exists() -> bool {
-    VIEW.with(|v| v.borrow().is_some())
+    VIEW.with(|v| v.borrow().is_some()) && STARTED.with(|s| s.get())
 }
 
 /// The WKWebView itself, for the move between the apps (glide.rs).
@@ -171,16 +256,10 @@ impl ContentHq {
         }
         let home = home_url(cx);
         let nav_home = home.clone();
-        let ipc_origin = billable_agents::util::origin_of(&home);
-        let origin = home.trim_end_matches('/').to_string();
-        // Tell FeedHQ it's inside Billable (the billable_shell cookie),
-        // so it shows its switch back to Billable.
-        let cookie = format!(
-            "try{{if(location.origin==={origin:?}){{document.cookie='billable_shell=1; path=/; max-age=31536000; samesite=lax{}'}}}}catch(e){{}}",
-            if home.starts_with("https") { "; secure" } else { "" }
-        );
+        let origins = site_origins(&home);
+        let ipc_origins = origins.clone();
+        let cookie = shell_cookie_script(&origins, &shell_cookies());
         let builder = WebViewBuilder::new()
-            .with_url(&home)
             .with_bounds(bounds)
             .with_user_agent(SAFARI_UA)
             .with_data_store_identifier(DATA_STORE)
@@ -193,7 +272,7 @@ impl ContentHq {
                 // The frame that sent it must be FeedHQ itself: never its
                 // Supabase pages, an iframe from elsewhere, or about:blank.
                 let from = billable_agents::util::origin_of(&request.uri().to_string());
-                if from.is_some() && from == ipc_origin {
+                if from.is_some_and(|f| ipc_origins.contains(&f)) {
                     crate::services::agents::from_page(request.into_body());
                 }
             })
@@ -219,12 +298,121 @@ impl ContentHq {
             });
         match builder.build_as_child(&*window) {
             Ok(view) => {
+                let store = unsafe { view.webview().configuration().websiteDataStore().httpCookieStore() };
                 VIEW.with(|v| *v.borrow_mut() = Some(std::mem::ManuallyDrop::new(Rc::new(view))));
                 self.failed = None;
+                // The first page waits for the cookies; if the store never
+                // answers, it opens anyway.
+                prepare_cookies(&store, home.clone());
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+                    cx.update(|_| open_first_page(&home));
+                })
+                .detach();
             }
             Err(e) => self.failed = Some(e.to_string()),
         }
     }
+}
+
+/// Load FeedHQ for the first time (once).
+fn open_first_page(home: &str) {
+    if STARTED.with(|s| s.replace(true)) {
+        return;
+    }
+    load(home);
+}
+
+/// A copy of `cookie` for another host, or a new cookie from scratch.
+fn cookie_for(host: &str, from: Option<&NSHTTPCookie>, name: &str, value: &str) -> Option<Retained<NSHTTPCookie>> {
+    let string = |s: &str| -> Retained<AnyObject> { Retained::into_super(Retained::into_super(NSString::from_str(s))) };
+    let (keys, mut values): (Vec<Retained<NSString>>, Vec<Retained<AnyObject>>) = match from.and_then(|c| c.properties()) {
+        Some(props) => props.to_vecs(),
+        None => unsafe {
+            let max_age = SHELL_COOKIE_MAX_AGE.to_string();
+            let pairs: [(&NSString, &str); 6] = [
+                (NSHTTPCookieName, name),
+                (NSHTTPCookieValue, value),
+                (NSHTTPCookieDomain, host),
+                (NSHTTPCookiePath, "/"),
+                (NSHTTPCookieMaximumAge, &max_age),
+                (NSHTTPCookieSecure, "TRUE"),
+            ];
+            (pairs.iter().map(|(k, _)| (*k).copy()).collect(), pairs.iter().map(|(_, v)| string(v)).collect())
+        },
+    };
+    let domain_key = unsafe { NSHTTPCookieDomain };
+    let mut has_domain = false;
+    for (k, v) in keys.iter().zip(values.iter_mut()) {
+        if **k == *domain_key {
+            // ".host" (a cookie for its subdomains too) stays that way.
+            let old = v.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_default();
+            *v = string(&if old.starts_with('.') { format!(".{host}") } else { host.to_string() });
+            has_domain = true;
+        }
+    }
+    let mut keys = keys;
+    if !has_domain {
+        keys.push(domain_key.copy());
+        values.push(string(host));
+    }
+    let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+    let props = NSDictionary::from_retained_objects(&key_refs, &values);
+    unsafe { NSHTTPCookie::cookieWithProperties(&props) }
+}
+
+/// Before the first page: mark the window as Billable's on FeedHQ's
+/// address, so even the first request carries it, and carry a sign-in made
+/// on FeedHQ's old address over to feedhq.app, so moving the window
+/// there signs nobody out. Then open FeedHQ.
+fn prepare_cookies(store: &WKHTTPCookieStore, home: String) {
+    let Some(host) = host_of(&home).map(|h| hostname(h).to_ascii_lowercase()) else {
+        open_first_page(&home);
+        return;
+    };
+    let secure = home.starts_with("https://");
+    let store_ref = store.retain();
+    let block = RcBlock::new(move |all: NonNull<NSArray<NSHTTPCookie>>| {
+        let all = unsafe { all.as_ref() }.to_vec();
+        let plain = |c: &NSHTTPCookie| c.domain().to_string().trim_start_matches('.').to_ascii_lowercase();
+        let mut add: Vec<Retained<NSHTTPCookie>> = Vec::new();
+        let mut drop: Vec<Retained<NSHTTPCookie>> = Vec::new();
+        if host != OLD_HOST && is_feedhq_host(&host) {
+            let here: Vec<String> = all.iter().filter(|c| plain(c) == host).map(|c| format!("{}\n{}", c.name(), c.path())).collect();
+            for c in all.iter().filter(|c| plain(c) == OLD_HOST) {
+                if !here.contains(&format!("{}\n{}", c.name(), c.path())) {
+                    add.extend(cookie_for(&host, Some(c), "", ""));
+                }
+                drop.push(c.clone());
+            }
+        }
+        if secure {
+            for (name, value) in shell_cookies() {
+                add.extend(cookie_for(&host, None, name, &value));
+            }
+        }
+        // The old address's copy goes once it's carried over, so signing
+        // out later can't bring it back.
+        for c in &drop {
+            unsafe { store_ref.deleteCookie_completionHandler(c, None) };
+        }
+        if add.is_empty() {
+            open_first_page(&home);
+            return;
+        }
+        let left = Rc::new(std::cell::Cell::new(add.len()));
+        for c in &add {
+            let (left, home) = (left.clone(), home.clone());
+            let done = RcBlock::new(move || {
+                left.set(left.get() - 1);
+                if left.get() == 0 {
+                    open_first_page(&home);
+                }
+            });
+            unsafe { store_ref.setCookie_completionHandler(c, Some(&done)) };
+        }
+    });
+    unsafe { store.getAllCookies(&block) };
 }
 
 /// The app switch with FeedHQ showing (SuiteSwitch value="content").
@@ -349,9 +537,8 @@ pub fn handle_view_links(cx: &mut App) {
         let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(|v| v.to_string());
         match kind.trim_end_matches('/') {
             "connect" => {
-                let page = VIEW.with(|v| v.borrow().as_ref().and_then(|view| view.url().ok())).unwrap_or_default();
-                let home = home_url(cx);
-                if host_of(&page).is_some() && host_of(&page) == host_of(&home) {
+                let page = page_url().unwrap_or_default();
+                if on_site(&page, &home_url(cx)) {
                     if let Some(token) = param("token") {
                         crate::platform::phone_connect_from_view(token, cx);
                     }
@@ -379,5 +566,36 @@ mod tests {
         assert!(google_sign_in("https://accounts.google.com/o/oauth2"));
         assert!(google_sign_in("https://accounts.google.ca/x"));
         assert!(!google_sign_in("https://google.com/"));
+    }
+
+    #[test]
+    fn feedhq_addresses_are_one_site() {
+        // A new window opens feedhq.app; one set up before keeps the old
+        // address, which may send it on to feedhq.app.
+        for home in [DEFAULT_URL, "https://content-hq-live.vercel.app", "https://feedhq.app/"] {
+            assert!(allowed("https://feedhq.app/login", home), "{home}");
+            assert!(allowed("https://www.feedhq.app/", home), "{home}");
+            assert!(allowed("https://content-hq-live.vercel.app/home", home), "{home}");
+            assert!(!allowed("https://feedhq.app.evil.example/", home), "{home}");
+            assert!(!allowed("https://evil-feedhq.app/", home), "{home}");
+            assert!(!allowed("http://feedhq.app/", home), "{home}");
+            assert!(on_site("https://FeedHQ.app/agents", home));
+            assert!(on_site("https://content-hq-live.vercel.app/agents", home));
+            assert!(!on_site("https://abc.supabase.co/auth/v1/authorize", home));
+            assert!(!on_site("https://accounts.google.com/", home));
+        }
+        assert_eq!(site_origins(DEFAULT_URL), ["https://feedhq.app", "https://www.feedhq.app", "https://content-hq-live.vercel.app"]);
+        // Somewhere else (a local FeedHQ) is only itself.
+        assert_eq!(site_origins("http://localhost:3000/"), ["http://localhost:3000"]);
+        assert!(!allowed("https://feedhq.app/", "http://localhost:3000"));
+        assert!(allowed("http://localhost:3000/login", "http://localhost:3000"));
+    }
+
+    #[test]
+    fn shell_cookie_on_every_feedhq_origin() {
+        let js = shell_cookie_script(&site_origins(DEFAULT_URL), &shell_cookies());
+        assert!(js.contains(r#"["https://feedhq.app","https://www.feedhq.app","https://content-hq-live.vercel.app"].includes(location.origin)"#), "{js}");
+        assert!(js.contains(r#"document.cookie="billable_shell"+'='+encodeURIComponent("1")+'; path=/; max-age=31536000; samesite=lax'+s"#), "{js}");
+        assert!(js.starts_with("try{") && js.ends_with("}catch(e){}"), "{js}");
     }
 }
