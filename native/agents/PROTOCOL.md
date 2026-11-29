@@ -219,6 +219,7 @@ their next message starts fresh with a handoff).
 | `memory.updated` | `projectId, text, updatedAt: string \| null` |
 | `limits.updated` | `limits: Limit[]` (see "Limits and schedules") |
 | `schedules.updated` | `schedules: Schedule[]` |
+| `thread.browser` | `threadId, on` (Chrome switched on for a chat, e.g. by itself because the message needs a browser; features "browser") |
 
 ## Orchestrator (Mac engine)
 

@@ -91,6 +91,16 @@ impl State {
         let _ = if on { self.store.set_meta(&browser_key(thread), "1") } else { self.store.delete_meta(&browser_key(thread)) };
     }
 
+    /// A message that needs a browser (a site, a link, a form, a CAPTCHA)
+    /// turns Chrome on for a Claude Code chat by itself, and says so.
+    pub(super) fn browser_if_needed(&self, thread: &str, agent: &str, text: &str) {
+        if agent != crate::claude::AGENT_ID || self.browser_on(thread) || !needs_browser(text) {
+            return;
+        }
+        self.set_browser(thread, true);
+        self.emit(Event::ThreadBrowser { thread_id: thread.to_string(), on: true });
+    }
+
     /// Git and the repository a chat works in, if it works in one.
     pub(super) fn repo_of(&self, thread: &str) -> Option<(Git, PathBuf)> {
         let git = self.git.clone()?;
@@ -380,5 +390,65 @@ impl State {
             "browser": self.browser_on(thread),
             "copy": self.copy_of(thread).map(|c| json!({ "branch": c.branch, "into": c.root.to_string_lossy(), "broughtIn": c.brought_in })),
         })
+    }
+}
+
+
+/// Whether a message asks for something only a browser can do: a link or a
+/// site's address, or words like "website", "log in to", "fill in the form",
+/// "captcha". Plain coding talk ("the login form component") isn't enough on
+/// its own.
+pub fn needs_browser(text: &str) -> bool {
+    let t = text.to_lowercase();
+    if t.contains("http://") || t.contains("https://") || t.contains("www.") {
+        return true;
+    }
+    // A bare address: word.tld, not a file name like page.tsx.
+    const TLDS: &[&str] = &["com", "ca", "org", "net", "io", "co", "app", "dev", "ai", "us", "uk", "shop", "store"];
+    let bare = t.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '"' | '\'' | '<' | '>')).any(|word| {
+        let word = word.trim_end_matches(['.', '!', '?', ':', ';']);
+        let mut parts = word.rsplitn(2, '.');
+        match (parts.next(), parts.next()) {
+            (Some(tld), Some(name)) => TLDS.contains(&tld.split('/').next().unwrap_or("")) && name.len() >= 2 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'),
+            _ => false,
+        }
+    });
+    if bare {
+        return true;
+    }
+    const PHRASES: &[&str] = &[
+        "website", "web site", "web page", "webpage", "in chrome", "in the browser", "in a browser", "use the browser", "open the browser", "browse to", "go to the site",
+        "captcha", "i'm not a robot", "im not a robot", "i am human", "live chat", "support chat", "chat with support", "fill in the form", "fill out the form", "fill out their form",
+        "online form", "web form", "sign in to my", "log in to my", "login to my", "log into my", "my account on", "book online", "order online", "checkout page", "on their site", "their website",
+    ];
+    PHRASES.iter().any(|p| t.contains(p))
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::needs_browser;
+
+    #[test]
+    fn a_site_or_a_browser_job_turns_chrome_on() {
+        for yes in [
+            "This is a test of the takeover link. Open https://www.google.com/recaptcha/api2/demo in Chrome.",
+            "check bestbuy.ca for the RTX price",
+            "Can you go on corsair.com and start a warranty claim?",
+            "fill out the form on their website for a refund",
+            "Solve the captcha for me",
+            "Join the live chat with Air Canada",
+            "log in to my Rogers account and download the bill",
+        ] {
+            assert!(needs_browser(yes), "{yes}");
+        }
+        for no in [
+            "Fix the failing test in src/app/page.tsx",
+            "Rename LoginForm to SignInForm",
+            "What does the build script do?",
+            "Write a caption for my beach video. Make it funny.",
+            "update package.json and run npm i",
+        ] {
+            assert!(!needs_browser(no), "{no}");
+        }
     }
 }

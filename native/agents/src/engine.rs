@@ -1470,6 +1470,10 @@ impl State {
                 c.loaded.remove(&t.id);
             }
         }
+        // Chrome on by itself when the message needs a browser (before the agent starts).
+        if t.worker_kind != Some(WorkerKind::Lookup) {
+            self.browser_if_needed(&t.id, &agent, &p.text);
+        }
         let history = if had_items { self.store.items(&t.id).map_err(store_err)? } else { Vec::new() };
         let shown = (!attached.shown.is_empty()).then(|| attached.shown.clone());
         let user = self.add_item(&t.id, Some(&turn_id), ItemKind::User, Some(text.clone()), |i| i.attachments = shown);
@@ -1529,6 +1533,10 @@ impl State {
         let Some(turn_id) = self.turns.get(&t.id).map(|turn| turn.id.clone()) else {
             return Err(ProtoError::new(ErrorCode::Busy, "This chat is still working. Stop it or wait for it to finish."));
         };
+        // Chrome can't join a running turn, but the next one has it.
+        if t.worker_kind != Some(WorkerKind::Lookup) {
+            self.browser_if_needed(&t.id, &t.agent, &text);
+        }
         let attached = attachments::prepare(&p.attachments, &self.attachments_dir(&t.id)).map_err(ProtoError::bad_request)?;
         let shown = (!attached.shown.is_empty()).then(|| attached.shown.clone());
         let user = self.add_item(&t.id, Some(&turn_id), ItemKind::User, Some(text.clone()), |i| i.attachments = shown);
