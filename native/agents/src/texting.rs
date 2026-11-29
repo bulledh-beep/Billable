@@ -329,6 +329,9 @@ impl Run {
             .build()
             .into();
         let mut saved = load(&self.state_file);
+        // The texting Mac stays awake (the display may sleep), so texts
+        // never wait for someone to wake it.
+        let mut keeper = crate::keeper::Keeper::default();
         let mut enabled = false;
         let mut sent_report: Vec<Value> = Vec::new();
         let mut started_report: Vec<Value> = Vec::new();
@@ -448,6 +451,7 @@ impl Run {
             if !here {
                 enabled = false;
             }
+            keeper.set(enabled);
             let handle = reply.get("handle").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()).map(str::to_string);
             if handle.is_some() && handle != saved.handle {
                 saved.handle = handle;
