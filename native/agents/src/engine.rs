@@ -18,6 +18,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
@@ -425,6 +426,8 @@ struct State {
     grants: HashMap<String, HashSet<String>>,
     /// Open "Let this chat use …?" cards: item id → (thread, grant).
     computer_cards: HashMap<String, (String, String)>,
+    /// Chats waiting while the person has their browser (takeover.rs): set to stop.
+    takeovers: HashMap<String, Arc<AtomicBool>>,
     /// The plan meter: each limit window as last reported (limits.rs).
     limits: Vec<crate::limits::Limit>,
     /// Messages to send at a set time; saved in meta "schedules".
@@ -564,6 +567,7 @@ impl State {
             claude_commands: Vec::new(),
             grants: HashMap::new(),
             computer_cards: HashMap::new(),
+            takeovers: HashMap::new(),
             limits: Vec::new(),
             schedules: Vec::new(),
             keeper: crate::keeper::Keeper::default(),
@@ -2292,6 +2296,10 @@ impl State {
         };
         t.updated_at = now_iso();
         self.save_thread(&t);
+        // Nobody is waiting for the browser any more.
+        if let Some(stop) = self.takeovers.remove(thread) {
+            stop.store(true, Ordering::SeqCst);
+        }
         // A turn that ended can't hear an answer; the card stays open.
         let (gone, keep): (Vec<Ask>, Vec<Ask>) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.thread == thread);
         self.asks = keep;
@@ -2337,6 +2345,9 @@ impl State {
                 let mut tools = orchestrator::tools(seat, &models, t.project_id.is_some());
                 if let Value::Array(list) = &mut tools {
                     list.extend(computer::tools());
+                    if self.browser_on(thread) {
+                        list.push(crate::takeover::tool());
+                    }
                 }
                 let _ = reply.send(Ok(tools));
                 return;
@@ -2345,6 +2356,9 @@ impl State {
         };
         if name.starts_with(computer::PREFIX) {
             return self.computer_call(&t, &name, args, reply);
+        }
+        if name == crate::takeover::TOOL {
+            return self.takeover_call(&t, args, reply);
         }
         let coordinator = |r: Result<Value, String>| {
             if seat == Seat::Coordinator {
@@ -2674,6 +2688,34 @@ impl State {
         self.computer_cards.insert(item.id.clone(), (t.id.clone(), grant.clone()));
         self.asks.push(Ask { thread: t.id.clone(), item: item.id, until: Instant::now() + Duration::from_secs(orchestrator::ASK_WAIT_SECS), reply, computer: Some((name.to_string(), args, grant)) });
         self.set_status(&t.id);
+    }
+
+    /// Hand Chrome to the person (takeover.rs): the call waits, so the chat
+    /// is paused, until they hand it back, the link runs out or the turn ends.
+    fn takeover_call(&mut self, t: &Thread, args: Value, reply: Sender<Result<Value, String>>) {
+        if !self.turns.contains_key(&t.id) {
+            let _ = reply.send(Err("Use it while you're answering the person's message.".into()));
+            return;
+        }
+        if !self.browser_on(&t.id) {
+            let _ = reply.send(Err("This chat doesn't have Chrome.".into()));
+            return;
+        }
+        if self.takeovers.get(&t.id).is_some_and(|s| !s.load(Ordering::SeqCst)) {
+            let _ = reply.send(Err("The person already has the browser. Wait for that one.".into()));
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.takeovers.insert(t.id.clone(), stop.clone());
+        // Nothing else on this Mac uses the screen meanwhile.
+        self.screen_holder = Some(t.id.clone());
+        let thread = t.id.clone();
+        std::thread::spawn(move || {
+            let result = crate::takeover::run(&thread, &args, &stop).map(|text| json!({ orchestrator::CONTENT: [{"type": "text", "text": text}] }));
+            // Done: a second takeover may start.
+            stop.store(true, Ordering::SeqCst);
+            let _ = reply.send(result);
+        });
     }
 
     /// Do it, off the engine thread (a screenshot takes a moment).
