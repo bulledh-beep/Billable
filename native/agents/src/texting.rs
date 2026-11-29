@@ -37,6 +37,8 @@ use serde_json::{json, Value};
 /// Starts a job the person texted START to: its chat id, or why it couldn't.
 pub trait TextEngine: Send + Sync + 'static {
     fn start_job(&self, title: &str, prompt: &str, how: &JobHow) -> Result<String, String>;
+    /// Stop a job that ran too long (does nothing once it has finished).
+    fn stop_job(&self, _thread: &str) {}
 }
 
 /// How FeedHQ wants a texted job started (an errand: Chrome on, `auto`).
@@ -215,6 +217,8 @@ const OFF_POLL: u64 = 60;
 pub const NO_ANSWER: &str = "Billable's agents didn't answer.";
 /// A start that failed is tried this many times in all, this far apart.
 const START_TRIES: u32 = 3;
+/// A make job is stopped after this long (FeedHQ calls it off then too).
+const MAKE_LIMIT: Duration = Duration::from_secs(25 * 60);
 #[cfg(not(test))]
 const START_RETRY: Duration = Duration::from_secs(60);
 #[cfg(test)]
@@ -340,6 +344,8 @@ impl Run {
         let mut done_starts: HashSet<String> = HashSet::new();
         // Starts that failed: tries so far, when to try again, and why.
         let mut start_retry: HashMap<String, (u32, Instant, String)> = HashMap::new();
+        // Make jobs running, to stop one that runs too long.
+        let mut makes: Vec<(String, Instant)> = Vec::new();
         // Starts given up on, told to FeedHQ once with the reason.
         let mut start_errors: Vec<Value> = Vec::new();
         let mut done_taps: HashSet<String> = HashSet::new();
@@ -411,6 +417,7 @@ impl Run {
             let res = http
                 .post(format!("{}/api/bots/texts", self.origin))
                 .header("Authorization", format!("Bearer {}", self.token))
+                .header("X-Billable-App-Version", env!("CARGO_PKG_VERSION"))
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .send(body.to_string().as_bytes());
@@ -556,6 +563,9 @@ impl Run {
                     Ok(chat) => {
                         done_starts.insert(id.to_string());
                         start_retry.remove(id);
+                        if how.kind.as_deref() == Some("make") {
+                            makes.push((chat.clone(), Instant::now()));
+                        }
                         started_report.push(json!({ "messageId": id, "jobRef": chat }));
                     }
                     Err(e) => {
@@ -578,6 +588,14 @@ impl Run {
                     }
                 }
             }
+            makes.retain(|(chat, at)| {
+                let over = at.elapsed() >= MAKE_LIMIT;
+                if over {
+                    eprintln!("texting: stopping {chat} after 25 minutes");
+                    self.engine.stop_job(chat);
+                }
+                !over
+            });
             // A job still waiting to start says why until it starts or is given up.
             if problem.is_none() {
                 problem = start_retry.values().next().map(|(_, _, e)| e.clone());

@@ -155,6 +155,8 @@ enum Cmd {
     ToolsDone { to: ReplyTo, cwd: Option<PathBuf>, result: Result<Option<servers::Statuses>, String> },
     /// A job the person texted START to (texting.rs).
     TextJob { title: String, prompt: String, how: crate::texting::JobHow, reply: Sender<Result<String, String>> },
+    /// Stop a texted job that ran too long (texting.rs).
+    TextStop { thread: String },
     Shutdown(Sender<()>),
 }
 
@@ -248,6 +250,10 @@ impl crate::texting::TextEngine for Engine {
         let (reply, rx) = mpsc::channel();
         self.tx.send(Cmd::TextJob { title: title.to_string(), prompt: prompt.to_string(), how: how.clone(), reply }).map_err(|_| "Billable's agents have stopped.".to_string())?;
         rx.recv_timeout(Duration::from_secs(20)).map_err(|_| crate::texting::NO_ANSWER.to_string())?
+    }
+
+    fn stop_job(&self, thread: &str) {
+        let _ = self.tx.send(Cmd::TextStop { thread: thread.to_string() });
     }
 }
 
@@ -417,6 +423,9 @@ struct State {
     schedules: Vec<crate::limits::Schedule>,
     /// Keeps the Mac awake while a turn runs (keeper.rs).
     keeper: crate::keeper::Keeper,
+    /// Make jobs started by text on a Mac nobody sits at: nothing in them
+    /// waits for a person (a step that would ask is turned down).
+    unattended: HashSet<String>,
     /// What [`Engine::status`] reads (the menu bar).
     shared_status: Arc<Mutex<AgentsStatus>>,
 }
@@ -550,6 +559,7 @@ impl State {
             limits: Vec::new(),
             schedules: Vec::new(),
             keeper: crate::keeper::Keeper::default(),
+            unattended: HashSet::new(),
             shared_status: Arc::default(),
         }
     }
@@ -703,6 +713,11 @@ impl State {
             Cmd::Orchestrate { thread, call, reply } => self.orchestrate(&thread, call, reply),
             Cmd::TextJob { title, prompt, how, reply } => {
                 let _ = reply.send(self.text_job(&title, &prompt, &how));
+            }
+            Cmd::TextStop { thread } => {
+                if self.turns.contains_key(&thread) {
+                    let _ = self.turn_stop(&thread);
+                }
             }
             Cmd::FolderPicked { to, path } => self.reply(&to, Ok(json!({ "path": path.map(|p| p.to_string_lossy().to_string()) }))),
             Cmd::Downloaded { begun, failed } => match failed {
@@ -1318,7 +1333,8 @@ impl State {
             .to_string());
         };
         let prompt = if prompt.trim().is_empty() { title } else { prompt };
-        let mode = how.mode.as_deref().and_then(Mode::parse);
+        // A make job runs in its own fresh folder with nobody to ask.
+        let mode = if make { Some(Mode::Auto) } else { how.mode.as_deref().and_then(Mode::parse) };
         let model = how.model.as_deref().filter(|m| agent.models.iter().any(|x| x.id == *m)).map(str::to_string).unwrap_or_else(|| agent.default_model.clone());
         // A make job works in its own fresh folder, ~/FeedHQ/Made/<folder>.
         let cwd = if make {
@@ -1333,6 +1349,9 @@ impl State {
             .thread_create(ThreadCreateParams { agent: agent.id.clone(), model, effort: None, cwd, role: None, project_id: None, mode })
             .map_err(|e| e.message)?;
         let id = made["thread"]["id"].as_str().unwrap_or_default().to_string();
+        if make {
+            self.unattended.insert(id.clone());
+        }
         if how.browser {
             self.set_browser(&id, true);
         }
@@ -2053,6 +2072,14 @@ impl State {
             return self.answer_agent(&a, Decision::Deny);
         }
         let item_id = tool_key.as_ref().and_then(|k| turn.keys.get(k)).cloned();
+        // A make job nobody watches: no questions or plans, and nothing the
+        // mode would ask about; it decides for itself or goes without.
+        if self.unattended.contains(thread) {
+            let allowed = !matches!(name, "AskUserQuestion" | "EnterPlanMode" | "ExitPlanMode")
+                && self.work_dir(thread).is_ok_and(|cwd| guard::verdict(Mode::Auto, name, input, &cwd) == guard::Verdict::Allow);
+            let a = OpenApproval { thread: thread.to_string(), native, agent, item_id };
+            return self.answer_agent(&a, if allowed { Decision::Allow } else { Decision::Deny });
+        }
         // The chat's mode may let it go ahead without the person.
         let mode = self.store.thread(thread).ok().flatten().and_then(|t| t.mode).unwrap_or_default();
         if mode != Mode::Ask {
