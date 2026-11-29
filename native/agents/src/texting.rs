@@ -21,14 +21,14 @@
 //! or `codex`, because the person asked for them by text.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,15 @@ const DEFAULT_POLL: u64 = 15;
 const WATCH: Duration = Duration::from_secs(1);
 /// While texting is off in FeedHQ, ask now and then whether it's on.
 const OFF_POLL: u64 = 60;
+/// What a start that timed out says: the job may have begun after all, so
+/// it isn't tried again.
+pub const NO_ANSWER: &str = "Billable's agents didn't answer.";
+/// A start that failed is tried this many times in all, this far apart.
+const START_TRIES: u32 = 3;
+#[cfg(not(test))]
+const START_RETRY: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const START_RETRY: Duration = Duration::from_millis(300);
 pub const FULL_DISK: &str = "Billable can't read Messages. Turn on Full Disk Access for Billable in System Settings, Privacy & Security.";
 
 pub struct TextLink {
@@ -324,6 +333,10 @@ impl Run {
         // Outbound ids already sent (or tried): FeedHQ may hand one out again before it hears.
         let mut done_out: HashSet<String> = HashSet::new();
         let mut done_starts: HashSet<String> = HashSet::new();
+        // Starts that failed: tries so far, when to try again, and why.
+        let mut start_retry: HashMap<String, (u32, Instant, String)> = HashMap::new();
+        // Starts given up on, told to FeedHQ once with the reason.
+        let mut start_errors: Vec<Value> = Vec::new();
         let mut done_taps: HashSet<String> = HashSet::new();
         // How the last tapback went, told to FeedHQ ("ok", "needs_accessibility", "unavailable").
         let mut tapbacks: Option<&'static str> = None;
@@ -386,6 +399,9 @@ impl Run {
             if let Some(need) = problem.as_deref().or(last_problem.as_deref()).and_then(needs) {
                 body["needs"] = json!(need);
             }
+            if !start_errors.is_empty() {
+                body["startErrors"] = json!(start_errors);
+            }
             body["texting"] = json!(if saved.off { "off" } else if claim { "claim" } else { "auto" });
             let res = http
                 .post(format!("{}/api/bots/texts", self.origin))
@@ -417,6 +433,7 @@ impl Run {
             // FeedHQ has what was sent: start over.
             sent_report.clear();
             started_report.clear();
+            start_errors.clear();
             if newest != saved.after {
                 saved.after = newest;
                 save(&self.state_file, &saved);
@@ -517,7 +534,7 @@ impl Run {
             }
             for job in handed("starts") {
                 let Some(id) = job.get("messageId").and_then(Value::as_str) else { continue };
-                if !done_starts.insert(id.to_string()) {
+                if done_starts.contains(id) || start_retry.get(id).is_some_and(|(_, at, _)| Instant::now() < *at) {
                     continue;
                 }
                 let title = job.get("title").and_then(Value::as_str).unwrap_or("");
@@ -530,9 +547,34 @@ impl Run {
                     folder: job.get("folder").and_then(Value::as_str).map(str::to_string),
                 };
                 match self.engine.start_job(title, prompt, &how) {
-                    Ok(chat) => started_report.push(json!({ "messageId": id, "jobRef": chat })),
-                    Err(e) => problem = Some(e),
+                    Ok(chat) => {
+                        done_starts.insert(id.to_string());
+                        start_retry.remove(id);
+                        started_report.push(json!({ "messageId": id, "jobRef": chat }));
+                    }
+                    Err(e) => {
+                        let tries = start_retry.get(id).map_or(0, |(n, _, _)| *n) + 1;
+                        eprintln!("texting: couldn't start {id} (try {tries}): {}", clip(&e, 300));
+                        if e == NO_ANSWER {
+                            // It may have begun after all: say so, without a chat to point to.
+                            done_starts.insert(id.to_string());
+                            start_retry.remove(id);
+                            started_report.push(json!({ "messageId": id }));
+                        } else if tries >= START_TRIES {
+                            done_starts.insert(id.to_string());
+                            start_retry.remove(id);
+                            start_errors.push(json!({ "messageId": id, "error": clip(&e, 500) }));
+                        } else {
+                            start_retry.insert(id.to_string(), (tries, Instant::now() + START_RETRY, e.clone()));
+                        }
+                        // The first reason this time round is the one shown.
+                        problem = problem.or(Some(e));
+                    }
                 }
+            }
+            // A job still waiting to start says why until it starts or is given up.
+            if problem.is_none() {
+                problem = start_retry.values().next().map(|(_, _, e)| e.clone());
             }
             if problem.is_none() && tapbacks == Some("needs_accessibility") {
                 problem = Some(ACCESSIBILITY.to_string());
@@ -550,7 +592,7 @@ impl Run {
             });
             // Report what was just sent straight away; otherwise wait,
             // looking at Messages every second for a new text to pass on.
-            let wait = if !sent_report.is_empty() || !started_report.is_empty() {
+            let wait = if !sent_report.is_empty() || !started_report.is_empty() || !start_errors.is_empty() {
                 1
             } else if enabled {
                 reply.get("nextPollSeconds").and_then(Value::as_u64).unwrap_or(DEFAULT_POLL).clamp(1, 300)
@@ -1286,6 +1328,77 @@ mod tests {
         assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
         // An errand: Chrome on, in the mode FeedHQ asked for.
         assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()), kind: Some("make".into()), model: Some("sonnet".into()), folder: Some("beach-carousel".into()) }]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fails each start the given number of times, then starts it.
+    struct FlakyEngine(Mutex<Vec<String>>, Mutex<HashMap<String, Vec<Result<String, String>>>>);
+
+    impl TextEngine for FlakyEngine {
+        fn start_job(&self, title: &str, _prompt: &str, _how: &JobHow) -> Result<String, String> {
+            self.0.lock().unwrap().push(title.into());
+            self.1.lock().unwrap().get_mut(title).and_then(|l| (!l.is_empty()).then(|| l.remove(0))).unwrap_or_else(|| Ok(format!("t_{title}")))
+        }
+    }
+
+    #[test]
+    fn tries_a_failed_start_again_but_not_one_that_timed_out() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let b = bodies.clone();
+        std::thread::spawn(move || {
+            for (n, s) in l.incoming().enumerate() {
+                let s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                let Ok(Some(req)) = read_request(&mut r) else { continue };
+                b.lock().unwrap().push(serde_json::from_slice(&req.body).unwrap());
+                if n >= 14 {
+                    write_response(&mut w, 401, &[], b"{}", false).unwrap();
+                    continue;
+                }
+                // FeedHQ hands both out on every check-in until it hears.
+                let reply = json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[],"nextPollSeconds":1,"starts":[
+                    {"messageId":"00000000-0000-0000-0000-0000000000a1","title":"dog","prompt":"A picture of a dog","kind":"make"},
+                    {"messageId":"00000000-0000-0000-0000-0000000000a2","title":"slow","prompt":"Slow"},
+                    {"messageId":"00000000-0000-0000-0000-0000000000a3","title":"never","prompt":"Never"}]});
+                write_response(&mut w, 200, &[("Content-Type", "application/json")], reply.to_string().as_bytes(), false).unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("billable-texting-retry-{}", std::process::id()));
+        let no = |e: &str| Err::<String, String>(e.to_string());
+        let plan = HashMap::from([
+            ("dog".to_string(), vec![no("Claude Code isn't signed in on this Mac."), no("Claude Code isn't signed in on this Mac.")]),
+            ("slow".to_string(), vec![no(NO_ANSWER)]),
+            ("never".to_string(), vec![no("x"), no("x"), no("x"), no("x")]),
+        ]);
+        let engine = Arc::new(FlakyEngine(Mutex::default(), Mutex::new(plan)));
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::default();
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: Arc::default(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), None);
+        let began = Instant::now();
+        while !link.status().refused && began.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(link.status().refused);
+        let calls = engine.0.lock().unwrap().clone();
+        let count = |t: &str| calls.iter().filter(|c| *c == t).count();
+        // Failed twice, started on the third try, then left alone.
+        assert_eq!(count("dog"), 3);
+        // Timed out: it may have begun, so it isn't tried again.
+        assert_eq!(count("slow"), 1);
+        // Three tries in all, then it gives up.
+        assert_eq!(count("never"), 3);
+        let bodies = bodies.lock().unwrap();
+        let started: Vec<&Value> = bodies.iter().flat_map(|b| b["started"].as_array().unwrap().iter()).collect();
+        // The timed-out one is reported without a chat, so FeedHQ stops handing it out.
+        assert_eq!(started, vec![&json!({"messageId":"00000000-0000-0000-0000-0000000000a2"}), &json!({"messageId":"00000000-0000-0000-0000-0000000000a1","jobRef":"t_dog"})]);
+        // The one given up on goes up once, with its reason.
+        let errors: Vec<&Value> = bodies.iter().filter_map(|b| b.get("startErrors")).flat_map(|e| e.as_array().unwrap().iter()).collect();
+        assert_eq!(errors, vec![&json!({"messageId":"00000000-0000-0000-0000-0000000000a3","error":"x"})]);
+        // While a start waits for another try, the check-in says why.
+        assert!(bodies[1]["problem"].is_string());
+        assert!(bodies.iter().any(|b| b["problem"] == "Claude Code isn't signed in on this Mac."));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

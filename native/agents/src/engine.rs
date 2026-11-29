@@ -247,7 +247,7 @@ impl crate::texting::TextEngine for Engine {
     fn start_job(&self, title: &str, prompt: &str, how: &crate::texting::JobHow) -> Result<String, String> {
         let (reply, rx) = mpsc::channel();
         self.tx.send(Cmd::TextJob { title: title.to_string(), prompt: prompt.to_string(), how: how.clone(), reply }).map_err(|_| "Billable's agents have stopped.".to_string())?;
-        rx.recv_timeout(Duration::from_secs(20)).map_err(|_| "Billable's agents didn't answer.".to_string())?
+        rx.recv_timeout(Duration::from_secs(20)).map_err(|_| crate::texting::NO_ANSWER.to_string())?
     }
 }
 

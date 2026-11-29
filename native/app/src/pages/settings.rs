@@ -1410,20 +1410,23 @@ impl SettingsPage {
 
         let mut rows = vec![srow("Version", Some(help), content)];
         if u.can_install {
-            let on = crate::services::auto_update::enabled(cx);
-            rows.push(srow(
-                "Automatically",
-                None,
-                fit(div()
-                    .id("auto-update")
-                    .flex()
-                    .items_center()
-                    .gap(r(2.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| crate::services::auto_update::set_enabled(!on, cx)))
-                    .child(checkbox(t, "auto-update-box", on, false))
-                    .child(text("Install updates and relaunch by itself", 13.0, 500, t.fg).line_height(px(18.)))),
-            ));
+            use crate::services::auto_update::{self, Note};
+            let on = auto_update::enabled(cx);
+            let mut auto = div().flex().flex_col().gap(r(1.)).child(fit(div()
+                .id("auto-update")
+                .flex()
+                .items_center()
+                .gap(r(2.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, _, cx| auto_update::set_enabled(!on, cx)))
+                .child(checkbox(t, "auto-update-box", on, false))
+                .child(text("Install updates and relaunch by itself", 13.0, 500, t.fg).line_height(px(18.)))));
+            // What a waiting update is waiting for, or why it failed.
+            if let Some(note) = auto_update::note().filter(|_| on) {
+                let color = if matches!(note, Note::Failed { .. }) { t.red } else { t.fg2 };
+                auto = auto.child(text(note.line(), 12.0, 500, color).line_height(r(5.)));
+            }
+            rows.push(srow("Automatically", None, auto));
         }
         section(t, "Updates", None, rows)
     }

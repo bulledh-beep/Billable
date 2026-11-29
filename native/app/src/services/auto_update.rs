@@ -1,5 +1,6 @@
 //! "Install updates automatically" (Settings → Updates), for a Mac nobody
-//! sits at. With it on, Billable looks for a new release every hour and,
+//! sits at. With it on, Billable looks for a new release every 15 minutes
+//! (and straight away when the switch goes on) and,
 //! when there is one, installs it and relaunches by itself, the same way
 //! "Install and relaunch" does (`updater::install`). It waits until that is
 //! safe:
@@ -14,7 +15,10 @@
 //! all start again on their own when Billable opens. The choice is this
 //! Mac's own (`ui-prefs.json`, never copied between Macs).
 
-use std::time::Duration;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use gpui::{App, AsyncApp};
 
@@ -23,11 +27,53 @@ use crate::{services::updater, store};
 /// The first look, a little after launch.
 const FIRST_CHECK: Duration = Duration::from_secs(3 * 60);
 /// Between looks while there is nothing new.
-const EVERY: Duration = Duration::from_secs(60 * 60);
+const EVERY: Duration = Duration::from_secs(15 * 60);
+/// How often the loop wakes to see whether a look is due (or the switch
+/// just went on).
+const TICK: Duration = Duration::from_secs(20);
 /// Between tries while an update is waiting for a safe moment.
 const WHILE_WAITING: Duration = Duration::from_secs(5 * 60);
 /// How long the Mac must have been left alone.
 const IDLE_FOR_SECS: f64 = 10.0 * 60.0;
+
+/// Where an automatic update stands, for Settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// A new version is waiting for a safe moment.
+    Waiting { version: String, why: Wait },
+    /// Installing failed (it tries again).
+    Failed { version: String, error: String },
+}
+
+impl Note {
+    pub fn line(&self) -> String {
+        match self {
+            Note::Waiting { version, why } => format!(
+                "{version} installs {}",
+                match why {
+                    Wait::AgentsWorking => "when no agent is working",
+                    Wait::DataSyncing => "when data sync finishes",
+                    Wait::InUse => "once this Mac is left alone for 10 minutes",
+                }
+            ),
+            Note::Failed { version, error } => format!("Couldn't install {version}: {error}"),
+        }
+    }
+}
+
+static NOTE: Mutex<Option<Note>> = Mutex::new(None);
+
+/// Where an automatic update stands now, if anywhere.
+pub fn note() -> Option<Note> {
+    NOTE.lock().ok().and_then(|n| n.clone())
+}
+
+fn set_note(note: Option<Note>, cx: &mut AsyncApp) {
+    let changed = NOTE.lock().map(|mut n| std::mem::replace(&mut *n, note.clone()) != note).unwrap_or(false);
+    if changed {
+        cx.update(|cx| cx.refresh_windows());
+    }
+}
 
 /// Whether this Mac installs updates by itself.
 pub fn enabled(cx: &App) -> bool {
@@ -84,34 +130,52 @@ pub fn start(cx: &mut App) {
         return;
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let mut wait = FIRST_CHECK;
+        let mut due = Instant::now() + FIRST_CHECK;
+        let mut was_on = cx.update(|cx| enabled(cx));
         loop {
-            cx.background_executor().timer(wait).await;
-            wait = EVERY;
-            if !cx.update(|cx| enabled(cx)) {
+            cx.background_executor().timer(TICK).await;
+            let on = cx.update(|cx| enabled(cx));
+            // Just switched on: look now rather than in up to 15 minutes.
+            if on && !was_on {
+                due = Instant::now();
+            }
+            was_on = on;
+            if !on {
+                set_note(None, cx);
                 continue;
             }
+            if Instant::now() < due {
+                continue;
+            }
+            due = Instant::now() + EVERY;
             let check = cx.update(|cx| updater::check(true, cx));
             let Ok(status) = check.await else { continue };
-            let Some(url) = status.download_url.clone().filter(|_| status.update_available) else { continue };
+            let Some(url) = status.download_url.clone().filter(|_| status.update_available) else {
+                set_note(None, cx);
+                continue;
+            };
+            let version = status.latest_version.clone().unwrap_or_default();
 
             let idle = cx.background_executor().spawn(async { idle_seconds() }).await;
             let working = crate::services::agents::status().map_or(0, |s| s.working);
             let busy = crate::services::datasync::busy();
             if let Some(why) = blocker(working, busy, idle) {
-                eprintln!("[billable] update {} waits: {why:?}", status.latest_version.as_deref().unwrap_or("?"));
-                wait = WHILE_WAITING;
+                eprintln!("[billable] update {version} waits: {why:?}");
+                set_note(Some(Note::Waiting { version, why }), cx);
+                due = Instant::now() + WHILE_WAITING;
                 continue;
             }
             // The switch could have gone off while we looked.
             if !cx.update(|cx| enabled(cx)) {
                 continue;
             }
-            eprintln!("[billable] installing {} by itself", status.latest_version.as_deref().unwrap_or("?"));
+            eprintln!("[billable] installing {version} by itself");
+            set_note(None, cx);
             let install = cx.update(|cx| updater::install(url, |_, _| {}, cx));
             if let Err(e) = install.await {
                 eprintln!("[billable] automatic update failed: {e:#}");
-                wait = WHILE_WAITING;
+                set_note(Some(Note::Failed { version, error: format!("{e}") }), cx);
+                due = Instant::now() + WHILE_WAITING;
             }
         }
     })
@@ -129,6 +193,13 @@ mod tests {
         assert_eq!(blocker(0, false, Some(30.0)), Some(Wait::InUse));
         assert_eq!(blocker(0, false, Some(601.0)), None);
         assert_eq!(blocker(0, false, None), None);
+    }
+
+    #[test]
+    fn says_what_an_update_waits_for() {
+        assert_eq!(Note::Waiting { version: "2.8.4".into(), why: Wait::AgentsWorking }.line(), "2.8.4 installs when no agent is working");
+        assert_eq!(Note::Waiting { version: "2.8.4".into(), why: Wait::InUse }.line(), "2.8.4 installs once this Mac is left alone for 10 minutes");
+        assert_eq!(Note::Failed { version: "2.8.4".into(), error: "No space".into() }.line(), "Couldn't install 2.8.4: No space");
     }
 
     #[test]
