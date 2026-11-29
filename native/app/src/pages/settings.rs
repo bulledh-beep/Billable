@@ -1246,6 +1246,38 @@ impl SettingsPage {
                     el = el.child(text(format!("{mac} handles texting."), 12.0, 500, t.fg3).line_height(px(16.)));
                 }
             }
+            // Why texts aren't being read or sent here (Full Disk Access,
+            // Messages automation), with a way straight to the setting.
+            if texting.here && on {
+                if let Some(problem) = texting.problem.clone().filter(|p| !p.is_empty()) {
+                    let pane = if problem == billable_agents::texting::FULL_DISK {
+                        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                    } else if problem.contains("Automation") {
+                        Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")
+                    } else {
+                        None
+                    };
+                    el = el.child(text(problem, 12.0, 500, t.red).line_height(px(16.)));
+                    if let Some(pane) = pane {
+                        let (fg3, accent) = (t.fg3, t.accent_text);
+                        el = el.child(fit(
+                            div()
+                                .id("texting-open-settings")
+                                .group("texting-open-settings")
+                                .flex()
+                                .items_center()
+                                .gap(r(1.))
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .text_color(fg3)
+                                .hover(move |st| st.text_color(accent))
+                                .on_click(move |_, _, cx| cx.open_url(pane))
+                                .child("Open System Settings")
+                                .child(icon(Lucide::ExternalLink).size(r(3.)).text_color(fg3).group_hover("texting-open-settings", move |st| st.text_color(accent))),
+                        ));
+                    }
+                }
+            }
             rows.push(srow("Texting", None, el));
         }
         Some(section(t, "Your Macs", None, rows))
