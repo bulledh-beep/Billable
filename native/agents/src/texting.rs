@@ -39,6 +39,10 @@ pub trait TextEngine: Send + Sync + 'static {
     fn start_job(&self, title: &str, prompt: &str, how: &JobHow) -> Result<String, String>;
     /// Stop a job that ran too long (does nothing once it has finished).
     fn stop_job(&self, _thread: &str) {}
+    /// Whether a job is still working (None: can't tell).
+    fn job_running(&self, _thread: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// How FeedHQ wants a texted job started (an errand: Chrome on, `auto`).
@@ -345,7 +349,7 @@ impl Run {
         // Starts that failed: tries so far, when to try again, and why.
         let mut start_retry: HashMap<String, (u32, Instant, String)> = HashMap::new();
         // Make jobs running, to stop one that runs too long.
-        let mut makes: Vec<(String, Instant)> = Vec::new();
+        let mut makes: Vec<(String, String, Instant)> = Vec::new();
         // Starts given up on, told to FeedHQ once with the reason.
         let mut start_errors: Vec<Value> = Vec::new();
         let mut done_taps: HashSet<String> = HashSet::new();
@@ -564,7 +568,7 @@ impl Run {
                         done_starts.insert(id.to_string());
                         start_retry.remove(id);
                         if how.kind.as_deref() == Some("make") {
-                            makes.push((chat.clone(), Instant::now()));
+                            makes.push((id.to_string(), chat.clone(), Instant::now()));
                         }
                         started_report.push(json!({ "messageId": id, "jobRef": chat }));
                     }
@@ -588,13 +592,21 @@ impl Run {
                     }
                 }
             }
-            makes.retain(|(chat, at)| {
+            // A make that ended (finished, or stopped at 25 minutes) may be
+            // offered again under the same id: FeedHQ puts a stalled one back
+            // in line once.
+            makes.retain(|(id, chat, at)| {
                 let over = at.elapsed() >= MAKE_LIMIT;
                 if over {
                     eprintln!("texting: stopping {chat} after 25 minutes");
                     self.engine.stop_job(chat);
                 }
-                !over
+                // (Not in its first half-minute: FeedHQ hears it started first.)
+                let ended = over || (at.elapsed() > Duration::from_secs(30) && self.engine.job_running(chat) == Some(false));
+                if ended {
+                    done_starts.remove(id);
+                }
+                !ended
             });
             // A job still waiting to start says why until it starts or is given up.
             if problem.is_none() {

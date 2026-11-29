@@ -157,6 +157,8 @@ enum Cmd {
     TextJob { title: String, prompt: String, how: crate::texting::JobHow, reply: Sender<Result<String, String>> },
     /// Stop a texted job that ran too long (texting.rs).
     TextStop { thread: String },
+    /// Whether a texted job is still working.
+    TextRunning { thread: String, reply: Sender<bool> },
     Shutdown(Sender<()>),
 }
 
@@ -254,6 +256,12 @@ impl crate::texting::TextEngine for Engine {
 
     fn stop_job(&self, thread: &str) {
         let _ = self.tx.send(Cmd::TextStop { thread: thread.to_string() });
+    }
+
+    fn job_running(&self, thread: &str) -> Option<bool> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(Cmd::TextRunning { thread: thread.to_string(), reply }).ok()?;
+        rx.recv_timeout(Duration::from_secs(5)).ok()
     }
 }
 
@@ -713,6 +721,9 @@ impl State {
             Cmd::Orchestrate { thread, call, reply } => self.orchestrate(&thread, call, reply),
             Cmd::TextJob { title, prompt, how, reply } => {
                 let _ = reply.send(self.text_job(&title, &prompt, &how));
+            }
+            Cmd::TextRunning { thread, reply } => {
+                let _ = reply.send(self.turns.contains_key(&thread) || self.worker_queue.iter().any(|(_, w, _)| *w == thread));
             }
             Cmd::TextStop { thread } => {
                 if self.turns.contains_key(&thread) {
