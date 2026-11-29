@@ -388,6 +388,36 @@ pub fn can_install() -> bool {
     app_bundle_path().is_some()
 }
 
+/// Why a signed Billable couldn't replace itself.
+pub const APP_MANAGEMENT: &str =
+    "macOS didn't let Billable replace itself. Turn on App Management for Billable in System Settings, Privacy & Security.";
+
+/// The System Settings pane that allows it.
+pub const APP_MANAGEMENT_PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
+
+/// Whether macOS lets this app change its own bundle (App Management).
+fn replaceable(bundle: &Path) -> bool {
+    let probe = bundle.join("Contents").join(".billable-update-check");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+fn failed_marker() -> PathBuf {
+    std::env::temp_dir().join("billable-update-failed")
+}
+
+/// Why the last install helper gave up, read once at launch.
+pub fn take_failed_install() -> Option<String> {
+    let path = failed_marker();
+    let why = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    Some(match why.trim() {
+        "app-management" => APP_MANAGEMENT.to_string(),
+        _ => "The new version couldn't be copied in. Billable kept the version you had.".to_string(),
+    })
+}
+
 /// Written to a temp file and run detached as Billable quits. It waits for
 /// Billable to exit, mounts the disk image, replaces the app bundle in place,
 /// ejects, and relaunches.
@@ -431,19 +461,40 @@ if [ -z "$MOUNT" ] || [ ! -d "$MOUNT" ]; then
   exit 1
 fi
 
-# Replace the .app bundle
-if ! rm -rf "$APP"; then
-  echo "could not remove old app" >> "$LOG"
+FAILED="${TMPDIR:-/tmp}/billable-update-failed"
+
+# macOS App Management can refuse changes inside a signed app. Try a tiny
+# write first so a refusal never leaves a half-deleted Billable behind.
+if ! touch "$APP/Contents/.billable-update-check" 2>>"$LOG"; then
+  echo "not allowed to change the app (App Management)" >> "$LOG"
+  echo app-management > "$FAILED"
+  hdiutil detach "$MOUNT" -quiet 2>/dev/null
+  open "$APP" 2>/dev/null
+  exit 1
+fi
+rm -f "$APP/Contents/.billable-update-check"
+
+# Replace the .app bundle, keeping the old one until the new one is in.
+OLD="$APP.old-$$"
+rm -rf "$OLD" 2>/dev/null
+if ! mv "$APP" "$OLD" 2>>"$LOG"; then
+  echo "could not move old app" >> "$LOG"
+  echo app-management > "$FAILED"
   hdiutil detach "$MOUNT" -quiet 2>/dev/null
   open "$APP" 2>/dev/null
   exit 1
 fi
 
-if ! cp -R "$MOUNT/Billable.app" "$APP"; then
-  echo "copy failed" >> "$LOG"
+if ! cp -R "$MOUNT/Billable.app" "$APP" 2>>"$LOG"; then
+  echo "copy failed, putting the old app back" >> "$LOG"
+  rm -rf "$APP" 2>/dev/null
+  mv "$OLD" "$APP" 2>>"$LOG"
+  echo copy > "$FAILED"
   hdiutil detach "$MOUNT" -quiet 2>/dev/null
+  open "$APP" 2>/dev/null
   exit 1
 fi
+rm -rf "$OLD" 2>/dev/null
 
 # Strip quarantine so Gatekeeper doesn't whine on relaunch
 xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
@@ -623,6 +674,9 @@ pub fn install(url: String, on_progress: impl Fn(UpdateProgress, &mut App) + 'st
             "Cannot write to {} — install location requires admin access. Use Download instead.",
             parent.display()
         )));
+    }
+    if !replaceable(&bundle) {
+        return Task::ready(Err(anyhow!(APP_MANAGEMENT)));
     }
     let pid = std::process::id();
     let job = with_progress(
