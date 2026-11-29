@@ -74,8 +74,9 @@ fn handle_links(cx: &mut App) {
             show_main_window(cx);
             with_main_window(cx, |w, cx| crate::shell::navigate_path("/content", w, cx));
             if code.len() >= 8 && code.len() <= 128 && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-                let home = crate::shell::content_hq::home_url(cx);
-                let callback = format!("{}/auth/callback?code={code}&next={next}", home.trim_end_matches('/'));
+                // Where the window is, which holds the sign-in's verifier.
+                let site = crate::shell::content_hq::site_url(cx);
+                let callback = format!("{}/auth/callback?code={code}&next={next}", site.trim_end_matches('/'));
                 PENDING_SIGNIN.with(|p| *p.borrow_mut() = Some(callback));
             }
             continue;

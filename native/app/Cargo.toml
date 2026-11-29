@@ -37,7 +37,7 @@ objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 # PDF exports: print the HTML with the system WebKit, then fit the pages to A4
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKNavigation", "WKNavigationDelegate"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKNavigation", "WKNavigationDelegate", "WKWebsiteDataStore", "WKHTTPCookieStore", "block2"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "objc2", "CGContext", "CGPDFContext", "CGPDFDocument", "CGPDFPage"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "objc2", "CFURL", "CFCGTypes", "CFDictionary"] }
 # The updater: a small blocking HTTP client (rustls + ring, webpki roots)

@@ -50,7 +50,7 @@ const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(8);
 const CHANGE_POLL_MS: i64 = 3_000;
 const LOOP_MS: u64 = 250;
 /// utils/contentHq.ts `CONTENT_HQ_DEFAULT_URL`
-pub const CONTENT_HQ_DEFAULT_URL: &str = "https://content-hq-live.vercel.app";
+pub const CONTENT_HQ_DEFAULT_URL: &str = "https://feedhq.app";
 
 // ---------- Public shapes (PhoneSyncStatus etc.) ----------
 
@@ -307,7 +307,7 @@ fn host_of(origin: &str) -> Option<String> {
 }
 
 /// FeedHQ's origin as Settings configures it (contenthq.ts
-/// `contentHqOrigin`), e.g. `https://content-hq-live.vercel.app`.
+/// `contentHqOrigin`), e.g. `https://feedhq.app`.
 pub fn content_hq_origin(cx: &App) -> Option<String> {
     let configured = store::db(cx).get_settings().ok().map(|s| s.text("content_hq_url").trim().to_string()).unwrap_or_default();
     let url = if configured.is_empty() { CONTENT_HQ_DEFAULT_URL.to_string() } else { configured };
