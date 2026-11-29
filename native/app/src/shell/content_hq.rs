@@ -220,8 +220,12 @@ pub fn page_url() -> Option<String> {
     VIEW.with(|v| v.borrow().as_ref().and_then(|view| view.url().ok()))
 }
 
+pub(crate) fn script(js: &str) {
+    run_script(js);
+}
+
 /// Run JavaScript in the view; false when there is no view yet.
-pub(crate) fn script(js: &str) -> bool {
+pub(crate) fn run_script(js: &str) -> bool {
     VIEW.with(|v| match v.borrow().as_ref() {
         Some(view) => view.evaluate_script(js).is_ok(),
         None => false,

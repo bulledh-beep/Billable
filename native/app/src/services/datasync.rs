@@ -187,7 +187,7 @@ fn loop_step(cx: &mut App) {
     let is_linked = linked();
     if with(|r| r.linked_cookie) != Some(is_linked) {
         let origins = crate::shell::content_hq::site_origins(&crate::shell::content_hq::home_url(cx));
-        if crate::shell::content_hq::script(&linked_script(&origins, is_linked, false)) {
+        if crate::shell::content_hq::run_script(&linked_script(&origins, is_linked, false)) {
             with(|r| r.linked_cookie = Some(is_linked));
         }
     }
