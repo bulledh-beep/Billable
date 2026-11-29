@@ -58,6 +58,13 @@ pub struct TextStatus {
     pub problem: Option<String>,
     /// FeedHQ refused the token: the link stopped.
     pub refused: bool,
+    /// Texting runs on this Mac. With more than one Mac only one does
+    /// (FeedHQ's bot_relays.connection_id).
+    pub here: bool,
+    /// The Mac that texts instead, when it's another one.
+    pub elsewhere: Option<String>,
+    /// The person switched "This Mac handles texting" off here.
+    pub off: bool,
 }
 
 /// Kept between launches so a text is read once.
@@ -65,6 +72,9 @@ pub struct TextStatus {
 struct Saved {
     handle: Option<String>,
     after: Option<i64>,
+    /// "This Mac handles texting" is off: never take texting on this Mac.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    off: bool,
 }
 
 const DEFAULT_POLL: u64 = 15;
@@ -75,6 +85,8 @@ pub const FULL_DISK: &str = "Billable can't read Messages. Turn on Full Disk Acc
 pub struct TextLink {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<TextStatus>>,
+    say: Arc<Mutex<Option<bool>>>,
+    poke: Arc<AtomicBool>,
 }
 
 impl TextLink {
@@ -84,7 +96,9 @@ impl TextLink {
 
     pub fn start_with(engine: Arc<dyn TextEngine>, messages: Box<dyn Messages>, origin: &str, token: &str, state_file: PathBuf, device: Option<String>) -> TextLink {
         let stop = Arc::new(AtomicBool::new(false));
-        let status = Arc::new(Mutex::new(TextStatus::default()));
+        let status = Arc::new(Mutex::new(TextStatus { here: true, off: load(&state_file).off, ..Default::default() }));
+        let say = Arc::new(Mutex::new(None));
+        let poke = Arc::new(AtomicBool::new(false));
         let mut run = Run {
             engine,
             messages,
@@ -94,9 +108,24 @@ impl TextLink {
             device,
             stop: stop.clone(),
             status: status.clone(),
+            say: say.clone(),
+            poke: poke.clone(),
         };
         std::thread::Builder::new().name("billable-texting".into()).spawn(move || run.go()).ok();
-        TextLink { stop, status }
+        TextLink { stop, status, say, poke }
+    }
+
+    /// "This Mac handles texting": on takes texting to this Mac at the next
+    /// check-in (FeedHQ moves it from any other Mac); off means this Mac
+    /// never texts, and lets go if it was. Kept between launches.
+    pub fn set_handles_texting(&self, on: bool) {
+        if let Ok(mut say) = self.say.lock() {
+            *say = Some(on);
+        }
+        if let Ok(mut s) = self.status.lock() {
+            s.off = !on;
+        }
+        self.poke.store(true, Ordering::SeqCst);
     }
 
     pub fn status(&self) -> TextStatus {
@@ -123,6 +152,8 @@ struct Run {
     device: Option<String>,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<TextStatus>>,
+    say: Arc<Mutex<Option<bool>>>,
+    poke: Arc<AtomicBool>,
 }
 
 impl Run {
@@ -142,7 +173,19 @@ impl Run {
         let mut done_starts: HashSet<String> = HashSet::new();
         let mut failures = 0u32;
         let mut last_problem: Option<String> = None;
+        // Claim texting once, at the first check-in after the switch went on.
+        let mut claim = false;
         while !self.stop.load(Ordering::SeqCst) {
+            if let Some(on) = self.say.lock().ok().and_then(|mut say| say.take()) {
+                claim = on;
+                if saved.off == on {
+                    saved.off = !on;
+                    save(&self.state_file, &saved);
+                }
+                if !on {
+                    enabled = false;
+                }
+            }
             // Read only while texting is on and its handle is known.
             let mut inbound: Vec<Inbound> = Vec::new();
             let mut newest = saved.after;
@@ -170,6 +213,7 @@ impl Run {
             if let Some(handle) = &saved.handle {
                 body["handle"] = json!(handle);
             }
+            body["texting"] = json!(if saved.off { "off" } else if claim { "claim" } else { "auto" });
             let res = http
                 .post(format!("{}/api/bots/texts", self.origin))
                 .header("Authorization", format!("Bearer {}", self.token))
@@ -196,6 +240,7 @@ impl Run {
                 }
             };
             failures = 0;
+            claim = false;
             // FeedHQ has what was sent: start over.
             sent_report.clear();
             started_report.clear();
@@ -205,6 +250,12 @@ impl Run {
             }
 
             enabled = reply.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            // Another Mac texts (FeedHQ before multi-Mac says nothing: this one).
+            let here = reply.get("textingMac").and_then(Value::as_str) != Some("elsewhere") && !saved.off;
+            let elsewhere = (!here).then(|| reply.get("handledBy").and_then(Value::as_str).map(str::to_string)).flatten();
+            if !here {
+                enabled = false;
+            }
             let handle = reply.get("handle").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()).map(str::to_string);
             if handle.is_some() && handle != saved.handle {
                 saved.handle = handle;
@@ -224,7 +275,9 @@ impl Run {
                 }
             }
 
-            for out in reply.get("outbound").and_then(Value::as_array).cloned().unwrap_or_default() {
+            // A Mac that doesn't text sends nothing and starts nothing.
+            let handed = |key: &str| if here { reply.get(key).and_then(Value::as_array).cloned().unwrap_or_default() } else { Vec::new() };
+            for out in handed("outbound") {
                 let (Some(id), Some(text)) = (out.get("id").and_then(Value::as_str), out.get("body").and_then(Value::as_str)) else { continue };
                 if !done_out.insert(id.to_string()) {
                     continue;
@@ -241,7 +294,7 @@ impl Run {
                     Err(e) => json!({ "id": id, "ok": false, "error": clip(&e, 500) }),
                 });
             }
-            for job in reply.get("starts").and_then(Value::as_array).cloned().unwrap_or_default() {
+            for job in handed("starts") {
                 let Some(id) = job.get("messageId").and_then(Value::as_str) else { continue };
                 if !done_starts.insert(id.to_string()) {
                     continue;
@@ -255,10 +308,14 @@ impl Run {
             }
             last_problem = if enabled { problem.clone() } else { None };
             let handle_now = saved.handle.clone();
+            let off = saved.off;
             self.set(|s| {
                 s.enabled = enabled;
                 s.handle = handle_now.clone();
                 s.problem = if enabled { problem.clone() } else { None };
+                s.here = here;
+                s.elsewhere = elsewhere.clone();
+                s.off = off;
             });
             // Report what was just sent straight away; otherwise wait.
             let wait = if !sent_report.is_empty() || !started_report.is_empty() {
@@ -281,7 +338,7 @@ impl Run {
     fn nap(&self, d: Duration) {
         let step = Duration::from_millis(100);
         let mut left = d;
-        while !self.stop.load(Ordering::SeqCst) && !left.is_zero() {
+        while !self.stop.load(Ordering::SeqCst) && !self.poke.swap(false, Ordering::SeqCst) && !left.is_zero() {
             let s = left.min(step);
             std::thread::sleep(s);
             left -= s;
@@ -596,6 +653,78 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), vec![("+15551234567".to_string(), "Reply Desk: Posted 2 replies.".to_string())]);
         assert_eq!(bodies[3]["inbound"], json!([]));
         assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn texts_from_one_mac_only() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let b = bodies.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                let Ok(Some(req)) = read_request(&mut r) else { continue };
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let say = body["texting"].as_str().unwrap_or("").to_string();
+                b.lock().unwrap().push(body);
+                // The other Mac has texting until this one claims it; even
+                // if FeedHQ handed work to a Mac that doesn't text, it must
+                // not be sent or started.
+                let reply = if say == "claim" {
+                    json!({"ok":true,"enabled":true,"textingMac":"here","handle":"+15551234567","outbound":[],"starts":[],"nextPollSeconds":5})
+                } else {
+                    json!({"ok":true,"enabled":true,"textingMac":"elsewhere","handledBy":"Mac mini","handle":"+15551234567",
+                        "outbound":[{"id":"00000000-0000-0000-0000-000000000009","body":"Should not go"}],
+                        "starts":[{"messageId":"00000000-0000-0000-0000-0000000000bb","title":"No","prompt":"No"}]})
+                };
+                write_response(&mut w, 200, &[("Content-Type", "application/json")], reply.to_string().as_bytes(), false).unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("billable-texting-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("texting.json");
+        let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let engine = Arc::new(FakeEngine(Mutex::default()));
+        let wait = |link: &TextLink, f: &dyn Fn(&TextStatus) -> bool| {
+            let began = Instant::now();
+            while !f(&link.status()) && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(f(&link.status()), "{:?}", link.status());
+        };
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone() }), &origin, "bhq_test", state.clone(), None);
+        wait(&link, &|s| !s.here);
+        assert_eq!(link.status().elsewhere.as_deref(), Some("Mac mini"));
+        assert!(!link.status().enabled);
+        assert_eq!(bodies.lock().unwrap()[0]["texting"], "auto");
+
+        // This Mac handles texting: one claim, then back to asking normally.
+        link.set_handles_texting(true);
+        wait(&link, &|s| s.here && s.enabled);
+        // Off: this Mac lets go and stays out, after a restart too.
+        link.set_handles_texting(false);
+        wait(&link, &|s| s.off && !s.here);
+        let n = bodies.lock().unwrap().len();
+        {
+            let all = bodies.lock().unwrap();
+            assert_eq!(all.iter().filter(|b| b["texting"] == "claim").count(), 1);
+            assert_eq!(all[n - 1]["texting"], "off");
+        }
+        drop(link);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone() }), &origin, "bhq_test", state, None);
+        assert!(link.status().off);
+        let began = Instant::now();
+        while bodies.lock().unwrap().len() <= n && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(bodies.lock().unwrap().last().unwrap()["texting"], "off");
+        drop(link);
+        assert!(sent.lock().unwrap().is_empty(), "a Mac that doesn't text sent {:?}", sent.lock().unwrap());
+        assert!(engine.0.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

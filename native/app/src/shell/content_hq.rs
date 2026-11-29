@@ -221,11 +221,15 @@ pub fn page_url() -> Option<String> {
 }
 
 pub(crate) fn script(js: &str) {
-    VIEW.with(|v| {
-        if let Some(view) = v.borrow().as_ref() {
-            let _ = view.evaluate_script(js);
-        }
-    });
+    run_script(js);
+}
+
+/// Run JavaScript in the view; false when there is no view yet.
+pub(crate) fn run_script(js: &str) -> bool {
+    VIEW.with(|v| match v.borrow().as_ref() {
+        Some(view) => view.evaluate_script(js).is_ok(),
+        None => false,
+    })
 }
 
 pub struct ContentHq {
@@ -258,7 +262,15 @@ impl ContentHq {
         let nav_home = home.clone();
         let origins = site_origins(&home);
         let ipc_origins = origins.clone();
-        let cookie = shell_cookie_script(&origins, &shell_cookies());
+        // Also which Mac this is, and whether it has its FeedHQ connection,
+        // so signing in on a new Mac connects it.
+        let mut cookies = shell_cookies();
+        cookies.push(("billable_device", crate::services::datasync::device_id()));
+        let cookie = format!(
+            "{};{}",
+            shell_cookie_script(&origins, &cookies),
+            crate::services::datasync::linked_script(&origins, crate::services::datasync::linked(), true)
+        );
         let builder = WebViewBuilder::new()
             .with_bounds(bounds)
             .with_user_agent(SAFARI_UA)

@@ -114,6 +114,20 @@ pub fn status() -> Option<billable_agents::AgentsStatus> {
     with(|b| b.engine.as_ref().map(Engine::status))
 }
 
+/// Texting on this Mac (Settings' Your Macs), while the link runs.
+pub fn texting_status() -> Option<billable_agents::texting::TextStatus> {
+    with(|b| b.texting.as_ref().map(|(_, link)| link.status()))
+}
+
+/// "This Mac handles texting".
+pub fn set_handles_texting(on: bool) {
+    with(|b| {
+        if let Some((_, link)) = b.texting.as_ref() {
+            link.set_handles_texting(on);
+        }
+    });
+}
+
 /// A message from FeedHQ's page (the web view's IPC handler, main
 /// thread). Kept for the next tick.
 pub fn from_page(message: String) {

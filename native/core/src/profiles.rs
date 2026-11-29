@@ -208,6 +208,23 @@ impl Profiles {
         self.write_index(&idx)
     }
 
+    /// Replace the profile list with another Mac's (data sync), keeping this
+    /// Mac's open profile when it's still there, else the first. Profiles
+    /// that leave the list keep their folders.
+    pub fn replace_profiles(&self, profiles: Vec<Profile>) -> Result<()> {
+        if profiles.is_empty() {
+            bail!("A profile list can't be empty");
+        }
+        let mut idx = self.read_index().unwrap_or(ProfilesFile { version: Some(Value::from(1)), active: None, profiles: Vec::new(), extra: Default::default() });
+        let active = idx.active.clone().filter(|a| profiles.iter().any(|p| &p.id == a)).unwrap_or_else(|| profiles[0].id.clone());
+        for p in &profiles {
+            fs::create_dir_all(self.profile_dir(&p.id))?;
+        }
+        idx.profiles = profiles;
+        idx.active = Some(active);
+        self.write_index(&idx)
+    }
+
     pub fn create_profile(&self, name: &str, color: Option<&str>) -> Result<Profile> {
         if js_trim(name).is_empty() {
             bail!("Name is required");
