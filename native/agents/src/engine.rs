@@ -154,7 +154,7 @@ enum Cmd {
     /// A Tools change or check finished (servers.rs): the list is sent again.
     ToolsDone { to: ReplyTo, cwd: Option<PathBuf>, result: Result<Option<servers::Statuses>, String> },
     /// A job the person texted START to (texting.rs).
-    TextJob { title: String, prompt: String, reply: Sender<Result<String, String>> },
+    TextJob { title: String, prompt: String, how: crate::texting::JobHow, reply: Sender<Result<String, String>> },
     Shutdown(Sender<()>),
 }
 
@@ -244,9 +244,9 @@ impl Engine {
 }
 
 impl crate::texting::TextEngine for Engine {
-    fn start_job(&self, title: &str, prompt: &str) -> Result<String, String> {
+    fn start_job(&self, title: &str, prompt: &str, how: &crate::texting::JobHow) -> Result<String, String> {
         let (reply, rx) = mpsc::channel();
-        self.tx.send(Cmd::TextJob { title: title.to_string(), prompt: prompt.to_string(), reply }).map_err(|_| "Billable's agents have stopped.".to_string())?;
+        self.tx.send(Cmd::TextJob { title: title.to_string(), prompt: prompt.to_string(), how: how.clone(), reply }).map_err(|_| "Billable's agents have stopped.".to_string())?;
         rx.recv_timeout(Duration::from_secs(20)).map_err(|_| "Billable's agents didn't answer.".to_string())?
     }
 }
@@ -701,8 +701,8 @@ impl State {
                 self.emit(Event::FeedhqStatus { connected: self.auth.connected(), account: self.auth.account() });
             }
             Cmd::Orchestrate { thread, call, reply } => self.orchestrate(&thread, call, reply),
-            Cmd::TextJob { title, prompt, reply } => {
-                let _ = reply.send(self.text_job(&title, &prompt));
+            Cmd::TextJob { title, prompt, how, reply } => {
+                let _ = reply.send(self.text_job(&title, &prompt, &how));
             }
             Cmd::FolderPicked { to, path } => self.reply(&to, Ok(json!({ "path": path.map(|p| p.to_string_lossy().to_string()) }))),
             Cmd::Downloaded { begun, failed } => match failed {
@@ -1301,17 +1301,23 @@ impl State {
 
     /// A chat for a job the person texted START to: Claude when it's ready,
     /// else Codex, on its default model, started with the job's prompt.
-    fn text_job(&mut self, title: &str, prompt: &str) -> Result<String, String> {
-        let agent = ["claude", "codex"]
+    fn text_job(&mut self, title: &str, prompt: &str, how: &crate::texting::JobHow) -> Result<String, String> {
+        // Chrome is Claude Code's: a browser job doesn't fall back to Codex.
+        let agents: &[&str] = if how.browser { &["claude"] } else { &["claude", "codex"] };
+        let agent = agents
             .iter()
             .find_map(|id| self.agents.iter().find(|a| a.id == *id && a.installed && a.signed_in))
             .cloned()
-            .ok_or_else(|| "Neither Claude Code nor Codex is signed in on this Mac.".to_string())?;
+            .ok_or_else(|| if how.browser { "Claude Code isn't signed in on this Mac." } else { "Neither Claude Code nor Codex is signed in on this Mac." }.to_string())?;
         let prompt = if prompt.trim().is_empty() { title } else { prompt };
+        let mode = how.mode.as_deref().and_then(Mode::parse);
         let made = self
-            .thread_create(ThreadCreateParams { agent: agent.id.clone(), model: agent.default_model.clone(), effort: None, cwd: None, role: None, project_id: None, mode: None })
+            .thread_create(ThreadCreateParams { agent: agent.id.clone(), model: agent.default_model.clone(), effort: None, cwd: None, role: None, project_id: None, mode })
             .map_err(|e| e.message)?;
         let id = made["thread"]["id"].as_str().unwrap_or_default().to_string();
+        if how.browser {
+            self.set_browser(&id, true);
+        }
         if !title.trim().is_empty() {
             let _ = self.thread_update(ThreadUpdateParams { thread_id: id.clone(), title: Some(title.to_string()), ..Default::default() });
         }

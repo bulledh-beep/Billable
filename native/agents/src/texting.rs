@@ -36,7 +36,16 @@ use serde_json::{json, Value};
 
 /// Starts a job the person texted START to: its chat id, or why it couldn't.
 pub trait TextEngine: Send + Sync + 'static {
-    fn start_job(&self, title: &str, prompt: &str) -> Result<String, String>;
+    fn start_job(&self, title: &str, prompt: &str, how: &JobHow) -> Result<String, String>;
+}
+
+/// How FeedHQ wants a texted job started (an errand: Chrome on, `auto`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobHow {
+    /// Claude Code with Chrome.
+    pub browser: bool,
+    /// The chat's permission mode ("ask", "edits", "trusted", "auto").
+    pub mode: Option<String>,
 }
 
 /// Where texts come from and go: Messages on this Mac (or a fake in tests).
@@ -403,7 +412,11 @@ impl Run {
                 }
                 let title = job.get("title").and_then(Value::as_str).unwrap_or("");
                 let prompt = job.get("prompt").and_then(Value::as_str).unwrap_or(title);
-                match self.engine.start_job(title, prompt) {
+                let how = JobHow {
+                    browser: job.get("browser").and_then(Value::as_bool).unwrap_or(false),
+                    mode: job.get("mode").and_then(Value::as_str).map(str::to_string),
+                };
+                match self.engine.start_job(title, prompt, &how) {
                     Ok(chat) => started_report.push(json!({ "messageId": id, "jobRef": chat })),
                     Err(e) => problem = Some(e),
                 }
@@ -839,10 +852,11 @@ mod tests {
         }
     }
 
-    struct FakeEngine(Mutex<Vec<(String, String)>>);
+    struct FakeEngine(Mutex<Vec<(String, String)>>, Mutex<Vec<JobHow>>);
     impl TextEngine for FakeEngine {
-        fn start_job(&self, title: &str, prompt: &str) -> Result<String, String> {
+        fn start_job(&self, title: &str, prompt: &str, how: &JobHow) -> Result<String, String> {
             self.0.lock().unwrap().push((title.into(), prompt.into()));
+            self.1.lock().unwrap().push(how.clone());
             Ok("t_job".into())
         }
     }
@@ -868,7 +882,7 @@ mod tests {
                     1 => {
                         // The person texts after texting was switched on.
                         ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new() });
-                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build."}],"nextPollSeconds":5})
+                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto"}],"nextPollSeconds":5})
                     }
                     2 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[],"nextPollSeconds":5}),
                     _ => {
@@ -881,7 +895,7 @@ mod tests {
         });
         let dir = std::env::temp_dir().join(format!("billable-texting-run-{}", std::process::id()));
         let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-        let engine = Arc::new(FakeEngine(Mutex::default()));
+        let engine = Arc::new(FakeEngine(Mutex::default(), Mutex::default()));
         let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone(), taps: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
         let began = Instant::now();
         while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
@@ -904,6 +918,8 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), vec![("+15551234567".to_string(), "Reply Desk: Posted 2 replies.".to_string())]);
         assert_eq!(bodies[3]["inbound"], json!([]));
         assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
+        // An errand: Chrome on, in the mode FeedHQ asked for.
+        assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()) }]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -940,7 +956,7 @@ mod tests {
         let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new() }]));
         let (sent, taps): (Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Vec<(i64, String)>>>) = Default::default();
         let messages = FakeMessages { inbox: inbox.clone(), sent: sent.clone(), taps: taps.clone() };
-        let link = TextLink::start_with(Arc::new(FakeEngine(Mutex::default())), Box::new(messages), &origin, "bhq_test", state.clone(), None);
+        let link = TextLink::start_with(Arc::new(FakeEngine(Mutex::default(), Mutex::default())), Box::new(messages), &origin, "bhq_test", state.clone(), None);
         let began = Instant::now();
         while bodies.lock().unwrap().is_empty() && began.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
@@ -1031,7 +1047,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = dir.join("texting.json");
         let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-        let engine = Arc::new(FakeEngine(Mutex::default()));
+        let engine = Arc::new(FakeEngine(Mutex::default(), Mutex::default()));
         let wait = |link: &TextLink, f: &dyn Fn(&TextStatus) -> bool| {
             let began = Instant::now();
             while !f(&link.status()) && began.elapsed() < Duration::from_secs(20) {
