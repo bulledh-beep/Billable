@@ -32,6 +32,9 @@ pub struct Prefs {
     /// billable.lineStyle (the invoice builder's line style)
     #[serde(default)]
     pub line_style: Option<String>,
+    /// Install updates automatically (services::auto_update). This Mac's own.
+    #[serde(default)]
+    pub auto_update: Option<bool>,
 }
 
 /// The timer as the toolbar sees it: one running entry, or one paused.
@@ -235,6 +238,7 @@ fn electron_prefs(dir: &std::path::Path) -> Prefs {
         last_seen_version: get("lastSeenVersion"),
         update_dismissed: get("update.dismissed"),
         line_style: get("lineStyle"),
+        auto_update: None,
     }
 }
 

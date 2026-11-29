@@ -860,6 +860,9 @@ impl Render for SettingsPage {
         if let Some(phone) = self.phone_section(&t, cx) {
             block = block.child(phone);
         }
+        if let Some(macs) = self.macs_section(&t, cx) {
+            block = block.child(macs);
+        }
 
         // Appearance
         let pref = store::store(cx).prefs.theme.clone().filter(|v| v == "dark" || v == "light" || v == "auto").unwrap_or_else(|| "auto".into());
@@ -1105,6 +1108,149 @@ impl SettingsPage {
         ]))
     }
 
+    /// Your Macs: Billable's data on every Mac signed in to the same FeedHQ
+    /// account (services/datasync.rs), and which Mac texts.
+    fn macs_section(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        use crate::services::{agents, datasync};
+        if !self.phone.status.as_ref().is_some_and(|s| s.connected) {
+            return None;
+        }
+        let sync = datasync::status();
+        let line = |color: gpui::Hsla, s: String| {
+            div()
+                .flex()
+                .items_start()
+                .gap(r(2.))
+                .child(div().mt(px(7.)).size(r(2.)).flex_none().rounded_full().bg(color))
+                .child(text(s, 13.0, 500, t.fg).line_height(px(18.)).min_w_0())
+        };
+        let ago = |at: &Option<String>| at.as_deref().filter(|s| !s.is_empty()).map(|s| format::relative(s, Local::now()).to_lowercase());
+        let other = sync.other.clone().unwrap_or_else(|| "your other Mac".into());
+        let sync_el = match sync.state {
+            datasync::State::Conflict => div()
+                .flex()
+                .flex_col()
+                .gap(r(3.))
+                .child(line(
+                    t.amber,
+                    if sync.first_time { format!("This Mac has its own Billable data, and so does {other}.") } else { format!("Changed on this Mac and on {other}.") },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(r(2.))
+                        .child(Button::secondary("datasync-keep", "Keep this Mac\u{2019}s").on_click(cx.listener(|_, _, _, cx| {
+                            datasync::choose(datasync::Choice::KeepThisMac);
+                            cx.notify();
+                        })))
+                        .child(Button::secondary("datasync-use", SharedString::from(format!("Use {other}\u{2019}s"))).on_click(cx.listener(|_, _, _, cx| {
+                            datasync::choose(datasync::Choice::UseOther);
+                            cx.notify();
+                        }))),
+                )
+                .child(text("The other one is kept as a backup.", 12.0, 500, t.fg3).line_height(px(16.))),
+            state => {
+                let (color, words) = match state {
+                    datasync::State::InStep => (t.blue, format!("Up to date{}", ago(&sync.synced_at).map(|a| format!(" \u{b7} {a}")).unwrap_or_default())),
+                    datasync::State::Saving => (t.blue, "Saving\u{2026}".to_string()),
+                    datasync::State::Bringing => (t.blue, "Bringing in changes\u{2026}".to_string()),
+                    datasync::State::Checking | datasync::State::Off => (t.gray, "Checking\u{2026}".to_string()),
+                    datasync::State::Stopped => (t.gray, "Off on this Mac".to_string()),
+                    datasync::State::Unavailable => (t.gray, "Not available on FeedHQ yet".to_string()),
+                    datasync::State::Offline => (t.amber, sync.message.clone().unwrap_or_else(|| "Offline".into())),
+                    datasync::State::Error | datasync::State::Conflict => (t.red, sync.message.clone().unwrap_or_else(|| "Couldn\u{2019}t sync".into())),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(r(3.))
+                    .child(line(color, words))
+                    .child(fit(Button::secondary("datasync-now", "Sync now").on_click(cx.listener(|_, _, _, cx| {
+                        datasync::check_now();
+                        cx.notify();
+                    }))))
+            }
+        };
+        let mut rows = vec![srow("Sync", None, sync_el)];
+        let roles = crate::services::phone::mac_roles();
+        if let Some(roles) = roles.as_ref() {
+            use crate::components::segmented::{segmented, Segment};
+            rows.push(srow(
+                "Billable data",
+                None,
+                fit(segmented(
+                    "mac-data",
+                    &roles.data,
+                    vec![Segment::new("sync".to_string(), "Sync"), Segment::new("backup".to_string(), "Backup copy"), Segment::new("off".to_string(), "Off")],
+                    |mode: String, window, cx| {
+                        crate::services::phone::set_role("data", &mode);
+                        datasync::check_now();
+                        window.refresh();
+                        let _ = cx;
+                    },
+                    cx,
+                )),
+            ));
+            let phone_here = roles.phone;
+            let mut phone_row = div().id("mac-phone").flex().items_center().gap(r(2.)).child(checkbox(t, "mac-phone-box", phone_here, false)).child(text(
+                "Your phone\u{2019}s changes come to this Mac",
+                13.0,
+                500,
+                t.fg,
+            )
+            .line_height(px(18.)));
+            if !phone_here {
+                phone_row = phone_row.cursor_pointer().on_click(cx.listener(|_, _, _, cx| {
+                    crate::services::phone::set_role("phone", "on");
+                    cx.notify();
+                }));
+            }
+            rows.push(srow("Phone", None, fit(phone_row)));
+            let agents_here = roles.agents;
+            rows.push(srow(
+                "Agents",
+                None,
+                fit(div()
+                    .id("mac-agents")
+                    .flex()
+                    .items_center()
+                    .gap(r(2.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        crate::services::phone::set_role("agents", if agents_here { "off" } else { "on" });
+                        cx.notify();
+                    }))
+                    .child(checkbox(t, "mac-agents-box", agents_here, false))
+                    .child(text("This Mac runs agents", 13.0, 500, t.fg).line_height(px(18.)))),
+            ));
+        }
+        if let Some(texting) = agents::texting_status() {
+            let on = !texting.off;
+            let mut el = div().flex().flex_col().gap(r(1.5)).child(fit(
+                div()
+                    .id("texting-here")
+                    .flex()
+                    .items_center()
+                    .gap(r(2.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        agents::set_handles_texting(!(on && texting.here));
+                        cx.notify();
+                    }))
+                    .child(checkbox(t, "texting-here-box", on && texting.here, false))
+                    .child(text("This Mac handles texting", 13.0, 500, t.fg).line_height(px(18.))),
+            ));
+            if !texting.here {
+                if let Some(mac) = texting.elsewhere.clone().filter(|m| !m.is_empty()) {
+                    el = el.child(text(format!("{mac} handles texting."), 12.0, 500, t.fg3).line_height(px(16.)));
+                }
+            }
+            rows.push(srow("Texting", None, el));
+        }
+        Some(section(t, "Your Macs", None, rows))
+    }
+
     /// The Updates section: version, check now, install, release notes.
     fn updates_section(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let u = &self.updater;
@@ -1228,7 +1374,24 @@ impl SettingsPage {
             }
         }
 
-        section(t, "Updates", None, vec![srow("Version", Some(help), content)])
+        let mut rows = vec![srow("Version", Some(help), content)];
+        if u.can_install {
+            let on = crate::services::auto_update::enabled(cx);
+            rows.push(srow(
+                "Automatically",
+                None,
+                fit(div()
+                    .id("auto-update")
+                    .flex()
+                    .items_center()
+                    .gap(r(2.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| crate::services::auto_update::set_enabled(!on, cx)))
+                    .child(checkbox(t, "auto-update-box", on, false))
+                    .child(text("Install updates and relaunch by itself", 13.0, 500, t.fg).line_height(px(18.)))),
+            ));
+        }
+        section(t, "Updates", None, rows)
     }
 }
 

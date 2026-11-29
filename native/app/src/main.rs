@@ -64,6 +64,8 @@ fn main() {
         platform::init(cx);
         services::phone::start(cx);
         services::agents::start(cx);
+        services::datasync::start(cx);
+        services::auto_update::start(cx);
         open_main_window(cx);
         #[cfg(feature = "snapshots")]
         snapshots::start(cx);

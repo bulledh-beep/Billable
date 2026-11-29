@@ -155,6 +155,61 @@ struct State {
     pending: HashMap<String, Pending>,
     request: Option<ConnectRequest>,
     listeners: Vec<(&'static str, Listener)>,
+    /// What this Mac does, as FeedHQ last said.
+    mac: Option<MacRoles>,
+    /// Changes made in Settings, sent with the next sync.
+    roles_out: serde_json::Map<String, Value>,
+}
+
+/// What this Mac does (FeedHQ's "What each Mac does"), from each sync's
+/// `mac`. Changed here or in FeedHQ's Settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacRoles {
+    /// The phone's changes come to this Mac.
+    pub phone: bool,
+    /// Agents started from FeedHQ run here.
+    pub agents: bool,
+    /// "sync", "backup" (keep a copy, never send) or "off".
+    pub data: String,
+}
+
+impl MacRoles {
+    fn from_json(v: &Value) -> Option<MacRoles> {
+        let v = v.as_object()?;
+        let data = v.get("data").and_then(Value::as_str).filter(|d| ["sync", "backup", "off"].contains(d)).unwrap_or("sync");
+        Some(MacRoles {
+            phone: v.get("phone").and_then(Value::as_bool).unwrap_or(true),
+            agents: v.get("agents").and_then(Value::as_bool).unwrap_or(false),
+            data: data.to_string(),
+        })
+    }
+}
+
+/// What this Mac does, with any change not yet sent already applied. None
+/// until FeedHQ has said (an older FeedHQ never does).
+pub fn mac_roles() -> Option<MacRoles> {
+    with(|s| {
+        let mut mac = s.mac.clone()?;
+        if s.roles_out.get("phone").and_then(Value::as_str) == Some("on") {
+            mac.phone = true;
+        }
+        if let Some(agents) = s.roles_out.get("agents").and_then(Value::as_str) {
+            mac.agents = agents == "on";
+        }
+        if let Some(data) = s.roles_out.get("data").and_then(Value::as_str) {
+            mac.data = data.to_string();
+        }
+        Some(mac)
+    })
+}
+
+/// Change what this Mac does: phone "on", agents "on"/"off", data
+/// "sync"/"backup"/"off". Sent straight away.
+pub fn set_role(role: &str, value: &str) {
+    with(|s| {
+        s.roles_out.insert(role.to_string(), Value::String(value.to_string()));
+    });
+    sync_soon();
 }
 
 thread_local! {
@@ -419,7 +474,7 @@ fn post(origin: &str, token: &str, path: &str, body: &str) -> anyhow::Result<Rep
 }
 
 /// `scutil --get ComputerName`, else the host name without `.local`.
-fn computer_name() -> String {
+pub(crate) fn computer_name() -> String {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let out = std::process::Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output();
@@ -494,6 +549,8 @@ struct Prepared {
     snapshot: Option<String>,
     hash: u64,
     profile_name: String,
+    /// Settings changes this sync carries.
+    roles: serde_json::Map<String, Value>,
 }
 
 fn prepare(cx: &App, c: &Conn) -> anyhow::Result<Prepared> {
@@ -512,7 +569,8 @@ fn prepare(cx: &App, c: &Conn) -> anyhow::Result<Prepared> {
     let include = with(|s| s.needs_snapshot || s.last_sent_hash != Some(hash)) || !acks.is_empty();
     let (_, _, name) = active_profile(cx);
     let profile_name = cut(&name.unwrap_or_else(|| c.profile_id.clone()), 200);
-    Ok(Prepared { acks, snapshot: include.then_some(snapshot), hash, profile_name })
+    let roles = with(|s| s.roles_out.clone());
+    Ok(Prepared { acks, snapshot: include.then_some(snapshot), hash, profile_name, roles })
 }
 
 #[derive(Serialize)]
@@ -522,12 +580,16 @@ struct AppInfo<'a> {
     profile_id: &'a str,
     profile_name: &'a str,
     device_name: &'a str,
+    /// This Mac's own id, so FeedHQ tells Macs apart (more than one Mac per account).
+    device_id: &'a str,
 }
 
 fn sync_body(c: &Conn, p: &Prepared, device_name: &str) -> String {
-    let app = AppInfo { version: env!("CARGO_PKG_VERSION"), profile_id: &c.profile_id, profile_name: &p.profile_name, device_name };
+    let device_id = crate::services::datasync::device_id();
+    let app = AppInfo { version: env!("CARGO_PKG_VERSION"), profile_id: &c.profile_id, profile_name: &p.profile_name, device_name, device_id: &device_id };
+    let roles = if p.roles.is_empty() { String::new() } else { format!(",\"roles\":{}", Value::Object(p.roles.clone())) };
     format!(
-        "{{\"schemaVersion\":1,\"app\":{},\"snapshot\":{},\"acks\":{}}}",
+        "{{\"schemaVersion\":1,\"app\":{},\"snapshot\":{},\"acks\":{}{roles}}}",
         serde_json::to_string(&app).unwrap_or_default(),
         p.snapshot.as_deref().unwrap_or("null"),
         serde_json::to_string(&p.acks).unwrap_or_else(|_| "[]".into())
@@ -668,6 +730,12 @@ fn handle_reply(cx: &mut App, c: &Conn, prepared: Prepared, reply: Reply) -> any
         200..=299 => {}
         status => {
             eprintln!("[phone] sync refused ({status}): {}", cut(&reply.body, 500));
+            // An older FeedHQ turns away the roles field: drop it rather
+            // than stop syncing.
+            if status == 400 && !prepared.roles.is_empty() {
+                with(|s| s.roles_out.clear());
+                return Ok(Some(0));
+            }
             let next = with(|s| {
                 s.failures += 1;
                 backoff_ms(s)
@@ -701,9 +769,19 @@ fn handle_reply(cx: &mut App, c: &Conn, prepared: Prepared, reply: Reply) -> any
         phone::mark_acked(db, &ids)?;
     }
     let needs_snapshot = json.get("needsSnapshot").is_some_and(js_truthy);
+    let mac = json.get("mac").and_then(MacRoles::from_json);
     with(|s| {
         if prepared.snapshot.is_some() {
             s.last_sent_hash = Some(prepared.hash);
+        }
+        // Sent and saved; a change made since stays for the next sync.
+        for (role, value) in &prepared.roles {
+            if s.roles_out.get(role) == Some(value) {
+                s.roles_out.remove(role);
+            }
+        }
+        if mac.is_some() {
+            s.mac = mac;
         }
         s.needs_snapshot = needs_snapshot;
         s.failures = 0;

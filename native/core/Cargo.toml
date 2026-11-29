@@ -11,6 +11,10 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+# Data sync between Macs: the copy is gzip, checked with SHA-256, and each Mac gets a random id
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha2 = "0.10"
+getrandom = "0.3"
 
 [dev-dependencies]
 # Exact float parsing when reading the Node side's JSON in the parity test

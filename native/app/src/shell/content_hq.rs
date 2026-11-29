@@ -135,12 +135,12 @@ pub fn page_url() -> Option<String> {
     VIEW.with(|v| v.borrow().as_ref().and_then(|view| view.url().ok()))
 }
 
-pub(crate) fn script(js: &str) {
-    VIEW.with(|v| {
-        if let Some(view) = v.borrow().as_ref() {
-            let _ = view.evaluate_script(js);
-        }
-    });
+/// Run JavaScript in the view; false when there is no view yet.
+pub(crate) fn script(js: &str) -> bool {
+    VIEW.with(|v| match v.borrow().as_ref() {
+        Some(view) => view.evaluate_script(js).is_ok(),
+        None => false,
+    })
 }
 
 pub struct ContentHq {
@@ -178,6 +178,17 @@ impl ContentHq {
         let cookie = format!(
             "try{{if(location.origin==={origin:?}){{document.cookie='billable_shell=1; path=/; max-age=31536000; samesite=lax{}'}}}}catch(e){{}}",
             if home.starts_with("https") { "; secure" } else { "" }
+        );
+        // And which Mac this is, and whether it has its FeedHQ connection,
+        // so signing in on a new Mac connects it.
+        let cookie = format!(
+            "{cookie};{}",
+            crate::services::datasync::cookie_script(
+                &origin,
+                home.starts_with("https"),
+                crate::services::datasync::linked(),
+                true,
+            )
         );
         let builder = WebViewBuilder::new()
             .with_url(&home)

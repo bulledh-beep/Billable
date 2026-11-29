@@ -18,6 +18,7 @@
 //! ```
 
 pub mod csv;
+pub mod datasync;
 pub mod db;
 pub mod js;
 pub mod models;
