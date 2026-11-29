@@ -97,7 +97,12 @@ pub trait Messages: Send + 'static {
     fn peek(&mut self, handles: &[String], after: i64) -> bool {
         matches!(self.read(handles, Some(after)), Ok((got, _)) if !got.is_empty())
     }
+    /// Send `body` to a person's handle, or to a group by its Messages
+    /// chat id ("iMessage;+;chat123…", see `is_chat_id`).
     fn send(&mut self, handle: &str, body: &str) -> Result<(), String>;
+    /// Read group chats too (FeedHQ's `groups`): texts in a group from the
+    /// same handles, each with its `chat`.
+    fn set_groups(&mut self, _on: bool) {}
     /// Send the file at `path` as an attachment.
     fn send_file(&mut self, _handle: &str, _path: &Path) -> Result<(), String> {
         Err("This Mac can't send files by text.".into())
@@ -154,6 +159,23 @@ pub struct Inbound {
     pub from: String,
     /// Pictures and PDFs that came with it, ready for FeedHQ.
     pub files: Vec<InboundFile>,
+    /// The group chat it was said in; None for a text to this Mac alone.
+    pub chat: Option<InChat>,
+}
+
+/// A group chat in Messages, for FeedHQ: its chat id (to send back to),
+/// its name (empty when it has none) and everyone in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InChat {
+    pub id: String,
+    pub name: String,
+    pub people: Vec<String>,
+}
+
+/// Whether `to` is a group's Messages chat id ("iMessage;+;chat123",
+/// "any;+;chat…") rather than a person's number or email.
+pub fn is_chat_id(to: &str) -> bool {
+    to.contains(";+;") && !to.contains('"') && !to.contains('\n')
 }
 
 /// A picture (as JPEG, shrunk) or a PDF that came with a text.
@@ -206,6 +228,9 @@ struct Saved {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     guests: Vec<String>,
     after: Option<i64>,
+    /// FeedHQ reads group chats (its `groups`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    groups: bool,
     /// "This Mac handles texting" is off: never take texting on this Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     off: bool,
@@ -389,6 +414,9 @@ impl Run {
                     if !m.from.is_empty() {
                         item["from"] = json!(m.from);
                     }
+                    if let Some(chat) = &m.chat {
+                        item["chat"] = json!({ "id": chat.id, "name": chat.name, "people": chat.people });
+                    }
                     if !m.files.is_empty() {
                         item["attachments"] = json!(m.files.iter().map(|f| json!({ "mediaType": f.media_type, "data": f.data })).collect::<Vec<_>>());
                     }
@@ -498,6 +526,13 @@ impl Run {
                     save(&self.state_file, &saved);
                 }
             }
+            // Older FeedHQ says nothing: no groups.
+            let groups = reply.get("groups").and_then(Value::as_bool).unwrap_or(false);
+            if groups != saved.groups {
+                saved.groups = groups;
+                save(&self.state_file, &saved);
+            }
+            self.messages.set_groups(saved.groups && enabled);
             if enabled && saved.after.is_none() {
                 if saved.handle.is_some() {
                     match self.messages.read(&saved.senders(), None) {
@@ -530,8 +565,16 @@ impl Run {
                 if !done_out.insert(id.to_string()) {
                     continue;
                 }
-                // `to`: a guest's reply goes to the guest.
-                let to = out.get("to").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| saved.handle.clone());
+                // `chat`: an answer in a group goes to the group; `to`: a guest's reply goes to the guest.
+                let chat = out.get("chat").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+                if let Some(c) = &chat {
+                    if !is_chat_id(c) || !saved.groups {
+                        done_out.insert(id.to_string());
+                        sent_report.push(json!({ "id": id, "ok": false, "error": "That group chat can't be texted from this Mac." }));
+                        continue;
+                    }
+                }
+                let to = chat.or_else(|| out.get("to").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| saved.handle.clone()));
                 let files: Vec<(String, String)> = out
                     .get("attachments")
                     .and_then(Value::as_array)
@@ -778,16 +821,17 @@ pub fn attributed_text(blob: &[u8]) -> Option<String> {
 /// Messages' own database on this Mac, read only, and AppleScript to send.
 pub struct MacMessages {
     db: PathBuf,
+    groups: bool,
 }
 
 impl MacMessages {
     pub fn new() -> MacMessages {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        MacMessages { db: home.join("Library/Messages/chat.db") }
+        MacMessages { db: home.join("Library/Messages/chat.db"), groups: false }
     }
 
     pub fn at(db: PathBuf) -> MacMessages {
-        MacMessages { db }
+        MacMessages { db, groups: false }
     }
 }
 
@@ -863,20 +907,26 @@ impl Messages for MacMessages {
     }
 
     fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
-        read_chat_db(&self.db, handles, after)
+        read_chat_db_opts(&self.db, handles, after, true, self.groups)
     }
 
     fn peek(&mut self, handles: &[String], after: i64) -> bool {
-        matches!(read_chat_db_with(&self.db, handles, Some(after), false), Ok((got, _)) if !got.is_empty())
+        matches!(read_chat_db_opts(&self.db, handles, Some(after), false, self.groups), Ok((got, _)) if !got.is_empty())
+    }
+
+    fn set_groups(&mut self, on: bool) {
+        self.groups = on;
     }
 
     fn send(&mut self, handle: &str, body: &str) -> Result<(), String> {
         // The text and handle go in as arguments, never into the script.
+        // A group goes by its chat id; a person by their handle.
+        let target = if is_chat_id(handle) { "send (item 1 of argv) to chat id (item 2 of argv)" } else { "send (item 1 of argv) to participant (item 2 of argv) of svc" };
         let script = [
             "on run argv",
             "tell application \"Messages\"",
             "set svc to 1st account whose service type = iMessage",
-            "send (item 1 of argv) to participant (item 2 of argv) of svc",
+            target,
             "end tell",
             "end run",
         ];
@@ -923,7 +973,11 @@ pub fn tapback_target(db: &Path, row: i64) -> Option<(String, String, i64)> {
         .ok()?;
     let top: i64 = conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).ok()?;
     let handle = handle.filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || "+@._-".contains(c)))?;
-    (from_me == 0 && newest == Some(row)).then_some((guid, handle, top))
+    // Never in a group: the picker would open the person's own conversation.
+    let in_group: bool = conn
+        .query_row("SELECT COALESCE(cache_roomnames, '') <> '' FROM message WHERE ROWID = ?1", [row], |r| r.get(0))
+        .unwrap_or(false);
+    (from_me == 0 && !in_group && newest == Some(row)).then_some((guid, handle, top))
 }
 
 /// Whether this Mac's tapback `kind` on the text `guid` is in Messages'
@@ -952,7 +1006,7 @@ fn osa_send_file(handle: &str, path: &Path) -> Result<(), String> {
         "set f to POSIX file (item 1 of argv)",
         "tell application \"Messages\"",
         "set svc to 1st account whose service type = iMessage",
-        "send f to participant (item 2 of argv) of svc",
+        if is_chat_id(handle) { "send f to chat id (item 2 of argv)" } else { "send f to participant (item 2 of argv) of svc" },
         "end tell",
         "end run",
     ];
@@ -1114,6 +1168,37 @@ fn shrink_image(path: &Path) -> Option<Vec<u8>> {
 /// `read_chat_db`, and with `files` the pictures and PDFs made ready too
 /// (without, a text that has any counts as new, for a quick look).
 pub fn read_chat_db_with(db: &Path, handles: &[String], after: Option<i64>, files: bool) -> Result<(Vec<Inbound>, i64), String> {
+    read_chat_db_opts(db, handles, after, files, false)
+}
+
+/// The group chat a row was said in, from Messages' chat tables: its chat
+/// id, name and the handles in it. None when it can't be found.
+fn row_chat(conn: &rusqlite::Connection, row: i64) -> Option<InChat> {
+    use rusqlite::OptionalExtension;
+    let (rowid, id, name): (i64, String, Option<String>) = conn
+        .query_row(
+            "SELECT c.ROWID, c.guid, c.display_name FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id WHERE j.message_id = ?1 LIMIT 1",
+            [row],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .ok()??;
+    if !is_chat_id(&id) {
+        return None;
+    }
+    let mut people = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT h.id FROM chat_handle_join ch JOIN handle h ON h.ROWID = ch.handle_id WHERE ch.chat_id = ?1 LIMIT 30") {
+        if let Ok(rows) = stmt.query_map([rowid], |r| r.get::<_, String>(0)) {
+            people = rows.flatten().collect();
+        }
+    }
+    Some(InChat { id, name: name.unwrap_or_default().trim().to_string(), people })
+}
+
+/// `read_chat_db_with`, and with `groups` texts the same people sent in
+/// group chats too, each with its chat (words only: a group's pictures stay
+/// in Messages).
+pub fn read_chat_db_opts(db: &Path, handles: &[String], after: Option<i64>, files: bool, groups: bool) -> Result<(Vec<Inbound>, i64), String> {
     use rusqlite::{Connection, OpenFlags};
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_| FULL_DISK.to_string())?;
     let top: i64 = conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).map_err(|e| {
@@ -1126,16 +1211,17 @@ pub fn read_chat_db_with(db: &Path, handles: &[String], after: Option<i64>, file
     })?;
     let Some(after) = after else { return Ok((Vec::new(), top)) };
     let want: std::collections::HashSet<String> = handles.iter().map(|h| handle_key(h)).filter(|k| !k.is_empty()).collect();
-    // Only one-to-one texts the person sent (not this Mac's own, not groups).
+    // Texts the people sent (not this Mac's own): one-to-one, and in
+    // groups only when FeedHQ reads them. Reactions and edits aren't texts.
     let mut stmt = conn
         .prepare(
-            "SELECT m.ROWID, m.text, m.attributedBody, h.id FROM message m JOIN handle h ON h.ROWID = m.handle_id \
-             WHERE m.ROWID > ?1 AND m.is_from_me = 0 AND (m.cache_roomnames IS NULL OR m.cache_roomnames = '') \
+            "SELECT m.ROWID, m.text, m.attributedBody, h.id, COALESCE(m.cache_roomnames, '') FROM message m JOIN handle h ON h.ROWID = m.handle_id \
+             WHERE m.ROWID > ?1 AND m.is_from_me = 0 AND (?2 = 1 OR m.cache_roomnames IS NULL OR m.cache_roomnames = '') \
              ORDER BY m.ROWID LIMIT 200",
         )
         .map_err(|e| format!("Billable couldn't read Messages: {e}"))?;
     let rows = stmt
-        .query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<Vec<u8>>>(2)?, r.get::<_, String>(3)?)))
+        .query_map(rusqlite::params![after, groups as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<Vec<u8>>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))
         .map_err(|e| format!("Billable couldn't read Messages: {e}"))?;
     let mut out = Vec::new();
     let mut last = after;
@@ -1145,7 +1231,7 @@ pub fn read_chat_db_with(db: &Path, handles: &[String], after: Option<i64>, file
     // too big: stop before it, and carry on from there next time.
     let mut stop_before: Option<i64> = None;
     for row in rows.flatten() {
-        let (id, text, blob, from) = row;
+        let (id, text, blob, from, room) = row;
         read += 1;
         if !want.contains(&handle_key(&from)) {
             last = last.max(id);
@@ -1153,11 +1239,24 @@ pub fn read_chat_db_with(db: &Path, handles: &[String], after: Option<i64>, file
         }
         let body = text.filter(|t| !t.trim().is_empty()).or_else(|| blob.as_deref().and_then(attributed_text)).unwrap_or_default();
         let body = body.replace('\u{fffc}', "").trim().to_string();
+        if !room.is_empty() {
+            // A group text: its words and its chat, or nothing. A tapback
+            // ("Loved “FeedHQ …”") isn't a text, so it never wakes FeedHQ.
+            last = last.max(id);
+            let reaction: i64 = conn.query_row("SELECT COALESCE(associated_message_type, 0) FROM message WHERE ROWID = ?1", [id], |r| r.get(0)).unwrap_or(0);
+            if reaction != 0 {
+                continue;
+            }
+            if let (false, Some(chat)) = (body.is_empty(), row_chat(&conn, id)) {
+                out.push(Inbound { row: id, body, from, files: Vec::new(), chat: Some(chat) });
+            }
+            continue;
+        }
         let found = row_files(&conn, id);
         if !files {
             last = last.max(id);
             if !body.is_empty() || !found.is_empty() {
-                out.push(Inbound { row: id, body, from, files: Vec::new() });
+                out.push(Inbound { row: id, body, from, files: Vec::new(), chat: None });
             }
             continue;
         }
@@ -1174,7 +1273,7 @@ pub fn read_chat_db_with(db: &Path, handles: &[String], after: Option<i64>, file
         batch += size;
         last = last.max(id);
         if !body.is_empty() || !made.is_empty() {
-            out.push(Inbound { row: id, body, from, files: made });
+            out.push(Inbound { row: id, body, from, files: made, chat: None });
         }
     }
     let newest = match stop_before {
@@ -1291,7 +1390,7 @@ mod tests {
              INSERT INTO message VALUES (6, '  START  ', NULL, 1, 0, '');",
         );
         let (got, top) = read_chat_db(&db, &hs(&["+1 555 123 4567"]), Some(1)).unwrap();
-        assert_eq!(got, vec![Inbound { row: 2, body: "YES".into(), from: "+15551234567".into(), files: vec![] }, Inbound { row: 6, body: "START".into(), from: "+15551234567".into(), files: vec![] }]);
+        assert_eq!(got, vec![Inbound { row: 2, body: "YES".into(), from: "+15551234567".into(), files: vec![], chat: None }, Inbound { row: 6, body: "START".into(), from: "+15551234567".into(), files: vec![], chat: None }]);
         assert_eq!(top, 6);
         assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
         // Texts from the person's Apple ID email count too, once FeedHQ
@@ -1303,7 +1402,7 @@ mod tests {
         );
         assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
         let (got, _) = read_chat_db(&db, &hs(&["5551234567", "todd@icloud.com"]), Some(6)).unwrap();
-        assert_eq!(got, vec![Inbound { row: 7, body: "from my email".into(), from: "Todd@iCloud.com".into(), files: vec![] }]);
+        assert_eq!(got, vec![Inbound { row: 7, body: "from my email".into(), from: "Todd@iCloud.com".into(), files: vec![], chat: None }]);
         assert!(read_chat_db(&db, &[], Some(0)).unwrap().0.is_empty());
         assert_eq!(read_chat_db(&dir.join("missing/chat.db"), &hs(&["x"]), None).unwrap_err(), FULL_DISK);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1344,7 +1443,7 @@ mod tests {
         // are left out; the text whose file is still arriving waits.
         let (got, newest) = read_chat_db(&db, &hs, Some(0)).unwrap();
         let data = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 tiny");
-        assert_eq!(got, vec![Inbound { row: 1, body: String::new(), from: "+15551234567".into(), files: vec![InboundFile { media_type: "application/pdf".into(), data }] }]);
+        assert_eq!(got, vec![Inbound { row: 1, body: String::new(), from: "+15551234567".into(), files: vec![InboundFile { media_type: "application/pdf".into(), data }], chat: None }]);
         assert_eq!(newest, 1);
         // A quick look still sees it, without making files.
         assert!(read_chat_db_with(&db, &hs, Some(1), false).unwrap().0.len() == 1);
@@ -1411,7 +1510,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", l.local_addr().unwrap());
         let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![] }]));
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![], chat: None }]));
         let (b, ib) = (bodies.clone(), inbox.clone());
         std::thread::spawn(move || {
             for (n, s) in l.incoming().enumerate() {
@@ -1426,7 +1525,7 @@ mod tests {
                     0 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[],"starts":[],"nextPollSeconds":5}),
                     1 => {
                         // The person texts after texting was switched on.
-                        ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new(), files: vec![] });
+                        ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new(), files: vec![], chat: None });
                         json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto","kind":"make","model":"sonnet","folder":"beach-carousel"}],"nextPollSeconds":5})
                     }
                     2 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[],"nextPollSeconds":5}),
@@ -1584,7 +1683,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("billable-texting-fast-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state = dir.join("texting.json");
-        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![] }]));
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![], chat: None }]));
         let (sent, taps): (Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Vec<(i64, String)>>>) = Default::default();
         let files: Arc<Mutex<Vec<(String, String, Vec<u8>)>>> = Arc::default();
         let messages = FakeMessages { inbox: inbox.clone(), sent: sent.clone(), taps: taps.clone(), files: files.clone() };
@@ -1596,7 +1695,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(300));
         let texted = Instant::now();
-        inbox.lock().unwrap().push(Inbound { row: 11, body: "hey".into(), from: "+15550001111".into(), files: vec![] });
+        inbox.lock().unwrap().push(Inbound { row: 11, body: "hey".into(), from: "+15550001111".into(), files: vec![], chat: None });
         while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1621,6 +1720,110 @@ mod tests {
         assert_eq!(reported[1]["ok"], false);
         // Guests are kept, so their texts are read after a restart too.
         assert_eq!(load(&state).senders(), vec!["+15551234567", "+15550001111", "555-000-1111"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_group_texts_only_when_asked() {
+        let dir = std::env::temp_dir().join(format!("billable-texting-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = chat_db(&dir);
+        add(
+            &db,
+            "CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, display_name TEXT);
+             CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+             CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+             INSERT INTO chat VALUES (7, 'iMessage;+;chat42', 'Shoot crew');
+             INSERT INTO chat_handle_join VALUES (7, 1), (7, 2);
+             INSERT INTO message VALUES (2, 'FeedHQ when is the shoot?', NULL, 1, 0, 'chat42');
+             INSERT INTO chat_message_join VALUES (7, 2);
+             INSERT INTO message VALUES (3, 'from a stranger in the group', NULL, 2, 0, 'chat42');
+             INSERT INTO chat_message_join VALUES (7, 3);
+             INSERT INTO message VALUES (4, 'just to me', NULL, 1, 0, NULL);",
+        );
+        let me = hs(&["+15551234567"]);
+        // Groups off (FeedHQ hasn't asked): only the one-to-one text.
+        let (got, top) = read_chat_db_opts(&db, &me, Some(1), true, false).unwrap();
+        assert_eq!(got.iter().map(|m| m.row).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(top, 4);
+        // Groups on: the person's group text with its chat, never the stranger's.
+        let (got, _) = read_chat_db_opts(&db, &me, Some(1), true, true).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].chat, Some(InChat { id: "iMessage;+;chat42".into(), name: "Shoot crew".into(), people: vec!["+15551234567".into(), "+15559999999".into()] }));
+        assert_eq!(got[0].body, "FeedHQ when is the shoot?");
+        assert_eq!(got[1].chat, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tells_a_chat_id_from_a_handle() {
+        assert!(is_chat_id("iMessage;+;chat123456"));
+        assert!(is_chat_id("any;+;chat1"));
+        assert!(!is_chat_id("+15551234567"));
+        assert!(!is_chat_id("iMessage;-;+15551234567"));
+        assert!(!is_chat_id("todd@icloud.com"));
+    }
+
+    struct GroupFake {
+        sent: Arc<Mutex<Vec<(String, String)>>>,
+        groups: Arc<Mutex<Vec<bool>>>,
+    }
+    impl Messages for GroupFake {
+        fn read(&mut self, _handles: &[String], _after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
+            Ok((vec![], 1))
+        }
+        fn send(&mut self, handle: &str, body: &str) -> Result<(), String> {
+            self.sent.lock().unwrap().push((handle.into(), body.into()));
+            Ok(())
+        }
+        fn set_groups(&mut self, on: bool) {
+            self.groups.lock().unwrap().push(on);
+        }
+    }
+
+    #[test]
+    fn answers_a_group_in_the_group() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let b = bodies.clone();
+        std::thread::spawn(move || {
+            let mut n = 0;
+            for s in l.incoming() {
+                let s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                let Ok(Some(req)) = read_request(&mut r) else { continue };
+                n += 1;
+                b.lock().unwrap().push(serde_json::from_slice(&req.body).unwrap());
+                let reply = match n {
+                    1 => json!({"ok":true,"enabled":true,"handle":"+15551234567","groups":true,"outbound":[
+                        {"id":"00000000-0000-0000-0000-00000000000a","body":"Thursday at 10.","chat":"iMessage;+;chat42"},
+                        {"id":"00000000-0000-0000-0000-00000000000b","body":"nope","chat":"+15550001111"}],"starts":[],"nextPollSeconds":1}),
+                    _ => {
+                        write_response(&mut w, 401, &[], b"{}", false).unwrap();
+                        continue;
+                    }
+                };
+                write_response(&mut w, 200, &[("Content-Type", "application/json")], reply.to_string().as_bytes(), false).unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("billable-texting-group-send-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (sent, groups): (Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Vec<bool>>>) = Default::default();
+        let link = TextLink::start_with(Arc::new(FakeEngine(Mutex::default(), Mutex::default())), Box::new(GroupFake { sent: sent.clone(), groups: groups.clone() }), &origin, "bhq_test", dir.join("texting.json"), None);
+        let began = Instant::now();
+        while !link.status().refused && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(link.status().refused);
+        assert_eq!(*groups.lock().unwrap(), vec![true]);
+        assert_eq!(*sent.lock().unwrap(), vec![("iMessage;+;chat42".to_string(), "Thursday at 10.".to_string())]);
+        let bodies = bodies.lock().unwrap();
+        let reported = bodies[1]["sent"].as_array().unwrap();
+        assert_eq!(reported[0], json!({"id":"00000000-0000-0000-0000-00000000000a","ok":true}));
+        assert_eq!(reported[1]["ok"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
