@@ -102,6 +102,8 @@ why, when it isn't certain; what's ready for them to review and what needs them;
 any part that's empty, and leave out how the work was done.\n\
 - The person may write while you work. Their message reaches you mid-turn: answer it in a line, keep going, and change \
 course only if it asks you to. If it changes what a running job should do, pass it on with message_agent.\n\
+- Code changes stay uncommitted for the person to review; commit only when they ask. When jobs change code in the same \
+repository at once, give each copy: true, then check each job's work and bring_in the ones that are right, one at a time.\n\
 - When the person states a standing preference (always, never, how they like things), save it with remember.";
 
 /// Said to a job's agent.
@@ -153,7 +155,9 @@ fn job_items(with_reason: bool) -> Value {
         "kind": {"type": "string", "enum": ["job", "lookup"], "description": "job (default): its own chat, can change things. lookup: quick and read-only."},
         "agent": {"type": "string", "enum": ["claude", "codex"]},
         "model": {"type": "string", "description": "A model id from the list above. Left out: haiku for a lookup, sonnet for a job."},
-        "effort": {"type": "string", "description": "An effort level the model allows, e.g. low, medium, high."}
+        "effort": {"type": "string", "description": "An effort level the model allows, e.g. low, medium, high."},
+        "copy": {"type": "boolean", "description": "Work in a separate copy of the repository on its own branch, so it can't clash with other jobs. Use it when two or more jobs change code in the same repository. Starts from the last commit."},
+        "browser": {"type": "boolean", "description": "Let it drive the person's Chrome (Claude in Chrome), for checking a page it built or reading a site that needs a real browser. Claude jobs only."}
     });
     if with_reason {
         props["reason"] = json!({"type": "string", "description": "Why this model and effort, in a few words (shown to the person)."});
@@ -229,6 +233,11 @@ They can drop jobs before starting it. Returns what they decided and the ids of 
                 "name": "list_agents",
                 "description": "List this chat's jobs and lookups with their kind, agent, model, effort and status.",
                 "inputSchema": {"type": "object", "properties": {}}
+            }));
+            out.push(json!({
+                "name": "bring_in",
+                "description": "Bring a job's separate copy (started with copy: true) into your folder as uncommitted changes, once you've checked its work. The person reviews them there before anything is committed.",
+                "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
             }));
             out.push(json!({
                 "name": "stop_agents",
@@ -343,7 +352,7 @@ mod tests {
         assert!(rpc(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, &engine).is_none());
         let list = rpc(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &engine).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["start_agents", "propose_plan", "wait_for_agents", "message_agent", "list_agents", "stop_agents", "ask_person"]);
+        assert_eq!(names, vec!["start_agents", "propose_plan", "wait_for_agents", "message_agent", "list_agents", "bring_in", "stop_agents", "ask_person"]);
         assert!(list["result"]["tools"][0]["description"].as_str().unwrap().contains("- claude: opus, haiku"));
         let r = rpc(br#"{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"list_agents","arguments":{}}}"#, &engine).unwrap();
         assert_eq!(r["id"], "x");

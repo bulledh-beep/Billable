@@ -135,6 +135,8 @@ pub struct Launch {
     pub read_only: bool,
     /// A coordinator: its helpers are FeedHQ jobs, never Claude Code's own.
     pub coordinator: bool,
+    /// Claude in Chrome: the agent may drive the person's Chrome.
+    pub chrome: bool,
 }
 
 /// The `--mcp-config` JSON: `feedhq` (the relay) and `billable`. `None`
@@ -179,6 +181,9 @@ pub fn launch_args(l: &Launch) -> Vec<String> {
     if let Some(cfg) = mcp_config(l) {
         a.push("--mcp-config".into());
         a.push(cfg);
+    }
+    if l.chrome {
+        a.push("--chrome".into());
     }
     a.push("--append-system-prompt".into());
     a.push(if l.notes.is_empty() { SYSTEM_NOTE.into() } else { format!("{SYSTEM_NOTE}\n\n{}", l.notes) });
@@ -664,7 +669,7 @@ mod tests {
     #[test]
     fn launch_flags() {
         let a =
-            launch_args(&Launch { model: "opus".into(), effort: Some("high".into()), resume: Some("s-1".into()), mcp_url: Some("http://127.0.0.1:9/mcp/x".into()), orchestrate_url: None, notes: String::new(), read_only: false, coordinator: false });
+            launch_args(&Launch { model: "opus".into(), effort: Some("high".into()), resume: Some("s-1".into()), mcp_url: Some("http://127.0.0.1:9/mcp/x".into()), orchestrate_url: None, notes: String::new(), read_only: false, coordinator: false, chrome: true });
         let joined = a.join(" ");
         for f in ["-p", "--input-format stream-json", "--output-format stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool stdio", "--model opus", "--effort high", "--resume s-1"] {
             assert!(joined.contains(f), "{f} missing from {joined}");
@@ -673,14 +678,14 @@ mod tests {
         let cfg: Value = serde_json::from_str(&a[i + 1]).unwrap();
         assert_eq!(cfg, json!({"mcpServers":{"feedhq":{"type":"http","url":"http://127.0.0.1:9/mcp/x"}}}));
         assert!(!a.iter().any(|x| x == "--allowedTools"));
-        let a = launch_args(&Launch { model: "haiku".into(), effort: None, resume: None, mcp_url: None, orchestrate_url: None, notes: String::new(), read_only: true, coordinator: false });
+        let a = launch_args(&Launch { model: "haiku".into(), effort: None, resume: None, mcp_url: None, orchestrate_url: None, notes: String::new(), read_only: true, coordinator: false, chrome: false });
         assert!(!a.iter().any(|x| x == "--effort" || x == "--resume" || x == "--mcp-config"));
         // A lookup can't write or run commands
         assert!(a.windows(2).any(|w| w == ["--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Bash"]));
         // ...but it can search the web and read pages
         assert!(a.windows(2).any(|w| w == ["--allowedTools", "WebSearch,WebFetch"]));
         // An orchestrator: both servers, the guidance, its own tools allowed
-        let a = launch_args(&Launch { model: "opus".into(), effort: None, resume: None, mcp_url: Some("http://h/mcp/x".into()), orchestrate_url: Some("http://h/mcp/x/orchestrate/t_1".into()), notes: crate::orchestrator::notes(Some(crate::orchestrator::Seat::Coordinator), None), read_only: false, coordinator: true });
+        let a = launch_args(&Launch { model: "opus".into(), effort: None, resume: None, mcp_url: Some("http://h/mcp/x".into()), orchestrate_url: Some("http://h/mcp/x/orchestrate/t_1".into()), notes: crate::orchestrator::notes(Some(crate::orchestrator::Seat::Coordinator), None), read_only: false, coordinator: true, chrome: false });
         let i = a.iter().position(|x| x == "--mcp-config").unwrap();
         let cfg: Value = serde_json::from_str(&a[i + 1]).unwrap();
         assert_eq!(cfg["mcpServers"]["billable"], json!({"type":"http","url":"http://h/mcp/x/orchestrate/t_1"}));

@@ -172,9 +172,16 @@ pub fn describe(name: &str, input: &Value) -> (String, Option<String>) {
     }
 }
 
+/// Claude Code's and Codex's file-editing tools.
+pub const EDIT_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch"];
+
 /// The input an MCP or FeedHQ call is shown with, as fields: an object of
 /// a readable size. Billable's own tools have their own cards.
 pub fn shown_input(name: &str, input: &Value) -> Option<Value> {
+    // File edits carry their text, for the inline diff.
+    if EDIT_TOOLS.contains(&name) {
+        return (input.is_object() && input.to_string().len() <= 60_000).then(|| input.clone());
+    }
     if !name.starts_with("mcp__") || name.starts_with(crate::orchestrator::TOOL_PREFIX) {
         return None;
     }
@@ -267,6 +274,8 @@ mod tests {
         assert_eq!(shown_input("mcp__feedhq__setPostPlan", &json!({})), None);
         assert_eq!(shown_input("mcp__billable__start_agents", &json!({"agents":[]})), None);
         assert_eq!(shown_input("Bash", &json!({"command":"ls"})), None);
+        assert_eq!(shown_input("Edit", &json!({"file_path":"a.rs","old_string":"a","new_string":"b"})), Some(json!({"file_path":"a.rs","old_string":"a","new_string":"b"})));
+        assert_eq!(shown_input("Write", &json!({"content":"x".repeat(70_000)})), None);
         assert_eq!(shown_input("mcp__x__y", &json!({"t":"a".repeat(9000)})), None);
     }
 

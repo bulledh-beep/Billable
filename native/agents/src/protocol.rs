@@ -319,6 +319,8 @@ pub enum ItemKind {
     Divider,
     Error,
     Decision,
+    /// What a turn changed in the chat's folder (after the turn).
+    Changes,
 }
 
 impl ItemKind {
@@ -331,6 +333,7 @@ impl ItemKind {
             ItemKind::Divider => "divider",
             ItemKind::Error => "error",
             ItemKind::Decision => "decision",
+            ItemKind::Changes => "changes",
         }
     }
 }
@@ -396,6 +399,30 @@ pub struct Item {
     /// A user item's attachments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<crate::attachments::Attachment>>,
+    /// A changes item's files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<TurnChanges>,
+}
+
+/// What one turn changed, file by file (the diff itself comes from
+/// repo.changes).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnChanges {
+    pub files: Vec<ChangedFile>,
+    pub added: u32,
+    pub removed: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: String,
+    pub added: u32,
+    pub removed: u32,
 }
 
 /// A question an agent put to the person (ask_person), or a plan of jobs
@@ -445,6 +472,12 @@ pub struct PlanJob {
     /// Why this model and effort, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Works in a separate copy of the repository, on its own branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy: bool,
+    /// May use Chrome (Claude in Chrome).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -616,7 +649,7 @@ pub struct ThreadsDeleteParams {
     pub thread_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadUpdateParams {
     pub thread_id: String,
@@ -738,6 +771,7 @@ mod tests {
             divider: None,
             decision: None,
             attachments: None,
+            changes: None,
         };
         assert_eq!(
             serde_json::to_value(&item).unwrap(),

@@ -34,6 +34,7 @@ use std::{
 };
 
 use billable_agents::{util::origin_of, Engine, EngineConfig, FolderAnswer, PickKind, RemoteLink, RemoteState, SecretStore, KEYCHAIN_SERVICE};
+use billable_agents::texting::TextLink;
 use gpui::{App, AsyncApp, PathPromptOptions};
 
 use crate::shell::content_hq;
@@ -92,6 +93,8 @@ struct Bridge {
     ready: bool,
     /// The remote link and the phone-sync connection it was made for.
     remote: Option<(u64, RemoteLink)>,
+    /// Texting FeedHQ through Messages (bots), on the same connection.
+    texting: Option<(u64, TextLink)>,
     /// A connection whose token FeedHQ refused: not tried again.
     refused_gen: Option<u64>,
     last_remote_check: Option<Instant>,
@@ -271,6 +274,11 @@ fn remote_tick(cx: &mut App) {
     let (gen, creds) = crate::services::phone::remote_credentials();
     // A link for an older connection, or one FeedHQ refused, stops.
     with(|b| {
+        if b.texting.as_ref().is_some_and(|(g, link)| *g != gen || creds.is_none() || link.status().refused) {
+            if let Some((_, link)) = b.texting.take() {
+                link.stop();
+            }
+        }
         let stale = b.remote.as_ref().is_some_and(|(g, link)| *g != gen || creds.is_none() || link.state() != RemoteState::Running);
         if stale {
             if let Some((g, link)) = b.remote.take() {
@@ -286,6 +294,11 @@ fn remote_tick(cx: &mut App) {
         return;
     }
     let Some(engine) = ensure_engine(cx) else { return };
+    if with(|b| b.texting.is_none()) {
+        let state = billable_core::profiles::user_data_dir().join("texting.json");
+        let texting = TextLink::start(Arc::new(engine.clone()), &origin, &token, state);
+        with(|b| b.texting = Some((gen, texting)));
+    }
     let link = RemoteLink::start(Arc::new(engine), &origin, &token);
     with(|b| b.remote = Some((gen, link)));
 }
@@ -310,7 +323,10 @@ pub fn start(cx: &mut App) {
 
 /// Stop the remote link and every agent process (at quit).
 fn shutdown() {
-    let (engine, remote) = with(|b| (b.engine.take(), b.remote.take()));
+    let (engine, remote, texting) = with(|b| (b.engine.take(), b.remote.take(), b.texting.take()));
+    if let Some((_, link)) = texting {
+        link.stop();
+    }
     if let Some((_, link)) = remote {
         link.stop();
     }

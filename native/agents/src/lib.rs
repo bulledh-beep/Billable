@@ -8,6 +8,7 @@ pub mod computer;
 pub mod discovery;
 pub mod driver;
 pub mod engine;
+pub mod git;
 pub mod guard;
 pub mod handoff;
 pub mod http;
@@ -22,6 +23,7 @@ pub mod remote;
 pub mod secrets;
 pub mod servers;
 pub mod store;
+pub mod texting;
 pub mod tools;
 pub mod util;
 
