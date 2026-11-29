@@ -254,7 +254,59 @@ pub fn perform(tool: &str, args: &Value) -> Result<Vec<Value>, String> {
     }
 }
 
-pub use mac::{access, front_app, request_control, request_screen};
+pub use mac::{access, front_app, key as press_key, request_control, request_screen, type_text};
+/// For taking over the browser (`takeover.rs`): Chrome's window, a picture
+/// of part of the screen, and input at display points.
+pub use mac::{bring_chrome, capture_region, chrome_window, drag_to, hold_display_awake, main_display, narrow_chrome, press_at, release_at, restore_chrome, scroll_at, tap_at};
+
+/// A part of the main display, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Region {
+    /// A point given as fractions of the region (0 to 1) → display points.
+    pub fn at(&self, fx: f64, fy: f64) -> (f64, f64) {
+        (self.x + fx.clamp(0.0, 1.0) * self.w, self.y + fy.clamp(0.0, 1.0) * self.h)
+    }
+}
+
+/// A JPEG's width and height, from its first frame header.
+pub fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        // Start-of-frame markers (not DHT C4, JPG C8 or DAC CC).
+        if (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += 2 + len;
+    }
+    None
+}
+
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -521,6 +573,275 @@ mod mac {
         Ok(())
     }
 
+    // ---------- Taking over the browser ----------
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *const c_void;
+        fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut CGRect) -> u8;
+        static kCGWindowOwnerName: *const c_void;
+        static kCGWindowBounds: *const c_void;
+        static kCGWindowLayer: *const c_void;
+        static kCGWindowOwnerPID: *const c_void;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> Ref;
+        fn AXUIElementCopyAttributeValue(element: Ref, attribute: *const c_void, value: *mut Ref) -> i32;
+        fn AXUIElementSetAttributeValue(element: Ref, attribute: *const c_void, value: *const c_void) -> i32;
+        fn AXValueCreate(kind: u32, value: *const c_void) -> Ref;
+        fn AXValueGetValue(value: Ref, kind: u32, out: *mut c_void) -> u8;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringGetCString(s: *const c_void, buf: *mut std::os::raw::c_char, size: isize, encoding: u32) -> u8;
+        fn CFNumberGetValue(n: *const c_void, kind: isize, out: *mut c_void) -> u8;
+        fn CFStringCreateWithCString(alloc: *const c_void, s: *const std::os::raw::c_char, encoding: u32) -> *const c_void;
+    }
+
+    const ON_SCREEN_ONLY: u32 = 1;
+    const EXCLUDE_DESKTOP: u32 = 1 << 4;
+    const UTF8: u32 = 0x0800_0100;
+    const SINT32: isize = 3;
+
+    fn cf_string(s: *const c_void) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let mut buf = vec![0 as std::os::raw::c_char; 512];
+        if unsafe { CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as isize, UTF8) } == 0 {
+            return None;
+        }
+        let c = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+        Some(c.to_string_lossy().into_owned())
+    }
+
+    /// The front Chrome window on screen, in display points.
+    pub fn chrome_window() -> Option<super::Region> {
+        front_chrome().map(|(r, _)| r)
+    }
+
+    fn front_chrome() -> Option<(super::Region, i32)> {
+        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+        if list.is_null() {
+            return None;
+        }
+        let mut found = None;
+        let n = unsafe { CFArrayGetCount(list) };
+        for i in 0..n {
+            let w = unsafe { CFArrayGetValueAtIndex(list, i) };
+            if w.is_null() {
+                continue;
+            }
+            let owner = cf_string(unsafe { CFDictionaryGetValue(w, kCGWindowOwnerName) }).unwrap_or_default();
+            if !(owner.starts_with("Google Chrome") || owner == "Chromium") {
+                continue;
+            }
+            let mut layer: i32 = -1;
+            let num = unsafe { CFDictionaryGetValue(w, kCGWindowLayer) };
+            if num.is_null() || unsafe { CFNumberGetValue(num, SINT32, &mut layer as *mut i32 as *mut c_void) } == 0 || layer != 0 {
+                continue;
+            }
+            let dict = unsafe { CFDictionaryGetValue(w, kCGWindowBounds) };
+            let mut r = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 0.0, height: 0.0 } };
+            if dict.is_null() || unsafe { CGRectMakeWithDictionaryRepresentation(dict, &mut r) } == 0 {
+                continue;
+            }
+            // Popups and the tab strip's bubbles are small; the window isn't.
+            if r.size.width < 300.0 || r.size.height < 200.0 {
+                continue;
+            }
+            let mut pid: i32 = 0;
+            let num = unsafe { CFDictionaryGetValue(w, kCGWindowOwnerPID) };
+            if !num.is_null() {
+                unsafe { CFNumberGetValue(num, SINT32, &mut pid as *mut i32 as *mut c_void) };
+            }
+            found = Some((super::Region { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height }, pid));
+            break;
+        }
+        unsafe { CFRelease(list) };
+        // Only the part on the main display.
+        let d = display();
+        found.and_then(|(r, pid)| {
+            let (x0, y0) = (r.x.max(0.0), r.y.max(0.0));
+            let (x1, y1) = ((r.x + r.w).min(d.0), (r.y + r.h).min(d.1));
+            (x1 - x0 >= 100.0 && y1 - y0 >= 100.0).then_some((super::Region { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, pid))
+        })
+    }
+
+    fn ax_name(name: &str) -> *const c_void {
+        let c = std::ffi::CString::new(name).unwrap_or_default();
+        unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) }
+    }
+
+    const AX_POINT: u32 = 1;
+    const AX_SIZE: u32 = 2;
+
+    /// Chrome's main window, through Accessibility (released by the caller).
+    fn chrome_ax_window() -> Option<Ref> {
+        let (_, pid) = front_chrome()?;
+        if pid <= 0 || unsafe { AXIsProcessTrusted() } == 0 {
+            return None;
+        }
+        let app = unsafe { AXUIElementCreateApplication(pid) };
+        if app.is_null() {
+            return None;
+        }
+        let attr = ax_name("AXMainWindow");
+        let mut win: Ref = std::ptr::null_mut();
+        let err = unsafe { AXUIElementCopyAttributeValue(app, attr, &mut win) };
+        unsafe {
+            CFRelease(attr);
+            CFRelease(app);
+        }
+        (err == 0 && !win.is_null()).then_some(win)
+    }
+
+    fn ax_get(win: Ref, name: &str, kind: u32, out: *mut c_void) -> bool {
+        let attr = ax_name(name);
+        let mut v: Ref = std::ptr::null_mut();
+        let err = unsafe { AXUIElementCopyAttributeValue(win, attr, &mut v) };
+        unsafe { CFRelease(attr) };
+        if err != 0 || v.is_null() {
+            return false;
+        }
+        let ok = unsafe { AXValueGetValue(v, kind, out) } != 0;
+        unsafe { CFRelease(v) };
+        ok
+    }
+
+    fn ax_set(win: Ref, name: &str, kind: u32, value: *const c_void) -> bool {
+        let v = unsafe { AXValueCreate(kind, value) };
+        if v.is_null() {
+            return false;
+        }
+        let attr = ax_name(name);
+        let err = unsafe { AXUIElementSetAttributeValue(win, attr, v) };
+        unsafe {
+            CFRelease(attr);
+            CFRelease(v);
+        }
+        err == 0
+    }
+
+    /// Make Chrome's window `width` points wide (sites show their phone
+    /// layout), and say where it was so it can go back.
+    pub fn narrow_chrome(width: f64) -> Option<super::Region> {
+        let win = chrome_ax_window()?;
+        let mut at = CGPoint { x: 0.0, y: 0.0 };
+        let mut size = CGSize { width: 0.0, height: 0.0 };
+        let read = ax_get(win, "AXPosition", AX_POINT, &mut at as *mut CGPoint as *mut c_void) && ax_get(win, "AXSize", AX_SIZE, &mut size as *mut CGSize as *mut c_void);
+        let was = super::Region { x: at.x, y: at.y, w: size.width, h: size.height };
+        let ok = read && size.width > width + 40.0 && {
+            let new = CGSize { width, height: size.height };
+            ax_set(win, "AXSize", AX_SIZE, &new as *const CGSize as *const c_void)
+        };
+        unsafe { CFRelease(win) };
+        ok.then_some(was)
+    }
+
+    /// Put Chrome's window back where and how big it was.
+    pub fn restore_chrome(was: super::Region) {
+        let Some(win) = chrome_ax_window() else { return };
+        let size = CGSize { width: was.w, height: was.h };
+        let at = CGPoint { x: was.x, y: was.y };
+        ax_set(win, "AXSize", AX_SIZE, &size as *const CGSize as *const c_void);
+        ax_set(win, "AXPosition", AX_POINT, &at as *const CGPoint as *const c_void);
+        unsafe { CFRelease(win) };
+    }
+
+    /// The whole main display, when Chrome can't be found.
+    pub fn main_display() -> super::Region {
+        let d = display();
+        super::Region { x: 0.0, y: 0.0, w: d.0, h: d.1 }
+    }
+
+    /// A JPEG of `r`, at most `long_side` pixels on its long side.
+    pub fn capture_region(r: super::Region, long_side: u32, quality: u32) -> Result<Vec<u8>, String> {
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err("Billable needs Screen Recording to show you the browser. Turn it on in Agents → Tools.".into());
+        }
+        let path: PathBuf = std::env::temp_dir().join(format!("billable-take-{}.jpg", crate::util::new_id("t")));
+        let p = path.to_string_lossy().to_string();
+        let rect = format!("{},{},{},{}", r.x.round() as i64, r.y.round() as i64, r.w.round().max(1.0) as i64, r.h.round().max(1.0) as i64);
+        let shot = run_with_timeout(Command::new("/usr/sbin/screencapture").args(["-x", "-R", &rect, "-t", "jpg", &p]), Duration::from_secs(10));
+        if shot.is_none_or(|o| o.status != Some(0)) || !path.exists() {
+            let _ = std::fs::remove_file(&path);
+            return Err("macOS didn't take the picture.".into());
+        }
+        let size = std::fs::read(&path).ok().and_then(|b| super::jpeg_size(&b));
+        let mut args = vec!["-s".to_string(), "formatOptions".to_string(), quality.clamp(20, 95).to_string()];
+        if size.is_none_or(|(w, h)| w.max(h) > long_side) {
+            args.extend(["-Z".to_string(), long_side.to_string()]);
+        }
+        args.push(p.clone());
+        let _ = run_with_timeout(Command::new("/usr/bin/sips").args(&args), Duration::from_secs(10));
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&path);
+        bytes
+    }
+
+    /// Chrome to the front, so what you see is what you tap.
+    pub fn bring_chrome() {
+        let _ = run_with_timeout(Command::new("/usr/bin/open").args(["-a", "Google Chrome"]), Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    /// Wake the display and keep it on until the child is killed.
+    pub fn hold_display_awake() -> Option<std::process::Child> {
+        let _ = run_with_timeout(Command::new("/usr/bin/caffeinate").args(["-u", "-t", "2"]), Duration::from_secs(4));
+        Command::new("/usr/bin/caffeinate").args(["-d", "-w", &std::process::id().to_string()]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()
+    }
+
+    fn at(x: f64, y: f64) -> CGPoint {
+        let d = display();
+        CGPoint { x: x.clamp(0.0, d.0 - 1.0), y: y.clamp(0.0, d.1 - 1.0) }
+    }
+
+    /// Click at display points.
+    pub fn tap_at(x: f64, y: f64, count: i64) -> Result<(), String> {
+        need_control()?;
+        let p = at(x, y);
+        mouse(MOUSE_MOVED, p, 0, 0, 0)?;
+        std::thread::sleep(Duration::from_millis(30));
+        for n in 1..=count.clamp(1, 3) {
+            mouse(1, p, 0, n, 0)?;
+            mouse(2, p, 0, n, 0)?;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        Ok(())
+    }
+
+    /// Scroll at display points, in lines (positive `dy` scrolls up).
+    pub fn scroll_at(x: f64, y: f64, dy: i32, dx: i32) -> Result<(), String> {
+        need_control()?;
+        mouse(MOUSE_MOVED, at(x, y), 0, 0, 0)?;
+        post(unsafe { CGEventCreateScrollWheelEvent(std::ptr::null_mut(), SCROLL_LINES, 2, dy, dx) })
+    }
+
+    /// Press the left button (the start of a drag).
+    pub fn press_at(x: f64, y: f64) -> Result<(), String> {
+        need_control()?;
+        let p = at(x, y);
+        mouse(MOUSE_MOVED, p, 0, 0, 0)?;
+        mouse(1, p, 0, 1, 0)
+    }
+
+    /// Move with the left button down.
+    pub fn drag_to(x: f64, y: f64) -> Result<(), String> {
+        need_control()?;
+        mouse(LEFT_DRAGGED, at(x, y), 0, 0, 0)
+    }
+
+    /// Let go of the left button.
+    pub fn release_at(x: f64, y: f64) -> Result<(), String> {
+        need_control()?;
+        mouse(2, at(x, y), 0, 1, 0)
+    }
+
     pub fn open_app(name: &str) -> Result<(), String> {
         let out = run_with_timeout(Command::new("/usr/bin/open").args(["-a", name]), Duration::from_secs(20)).ok_or("It took too long to open.")?;
         if out.status != Some(0) {
@@ -569,6 +890,39 @@ mod mac {
         Err(NO.into())
     }
     pub fn type_text(_: &str) -> Result<(), String> {
+        Err(NO.into())
+    }
+
+    pub fn chrome_window() -> Option<super::Region> {
+        None
+    }
+    pub fn main_display() -> super::Region {
+        super::Region { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 }
+    }
+    pub fn capture_region(_: super::Region, _: u32, _: u32) -> Result<Vec<u8>, String> {
+        Err(NO.into())
+    }
+    pub fn bring_chrome() {}
+    pub fn narrow_chrome(_: f64) -> Option<super::Region> {
+        None
+    }
+    pub fn restore_chrome(_: super::Region) {}
+    pub fn hold_display_awake() -> Option<std::process::Child> {
+        None
+    }
+    pub fn tap_at(_: f64, _: f64, _: i64) -> Result<(), String> {
+        Err(NO.into())
+    }
+    pub fn scroll_at(_: f64, _: f64, _: i32, _: i32) -> Result<(), String> {
+        Err(NO.into())
+    }
+    pub fn press_at(_: f64, _: f64) -> Result<(), String> {
+        Err(NO.into())
+    }
+    pub fn drag_to(_: f64, _: f64) -> Result<(), String> {
+        Err(NO.into())
+    }
+    pub fn release_at(_: f64, _: f64) -> Result<(), String> {
         Err(NO.into())
     }
     pub fn open_app(_: &str) -> Result<(), String> {
