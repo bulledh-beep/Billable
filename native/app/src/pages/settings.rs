@@ -1410,7 +1410,7 @@ impl SettingsPage {
 
         let mut rows = vec![srow("Version", Some(help), content)];
         if u.can_install {
-            use crate::services::auto_update::{self, Note};
+            use crate::services::{auto_update::{self, Note}, updater};
             let on = auto_update::enabled(cx);
             let mut auto = div().flex().flex_col().gap(r(1.)).child(fit(div()
                 .id("auto-update")
@@ -1424,7 +1424,26 @@ impl SettingsPage {
             // What a waiting update is waiting for, or why it failed.
             if let Some(note) = auto_update::note().filter(|_| on) {
                 let color = if matches!(note, Note::Failed { .. }) { t.red } else { t.fg2 };
+                let refused = matches!(&note, Note::Failed { error, .. } if error == updater::APP_MANAGEMENT);
                 auto = auto.child(text(note.line(), 12.0, 500, color).line_height(r(5.)));
+                if refused {
+                    let (fg3, accent) = (t.fg3, t.accent_text);
+                    auto = auto.child(fit(
+                        div()
+                            .id("app-management-open-settings")
+                            .group("app-management-open-settings")
+                            .flex()
+                            .items_center()
+                            .gap(r(1.))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(fg3)
+                            .hover(move |st| st.text_color(accent))
+                            .on_click(move |_, _, cx| cx.open_url(updater::APP_MANAGEMENT_PANE))
+                            .child("Open System Settings")
+                            .child(icon(Lucide::ExternalLink).size(r(3.)).text_color(fg3).group_hover("app-management-open-settings", move |st| st.text_color(accent))),
+                    ));
+                }
             }
             rows.push(srow("Automatically", None, auto));
         }

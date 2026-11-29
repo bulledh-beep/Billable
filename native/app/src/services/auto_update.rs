@@ -34,6 +34,9 @@ const TICK: Duration = Duration::from_secs(15);
 /// Between tries while an update is waiting for a safe moment.
 const WHILE_WAITING: Duration = Duration::from_secs(60);
 /// How long the Mac must have been left alone.
+/// After the install helper itself was refused (the app quit and came back
+/// on the old version), wait this long before quitting for it again.
+const AFTER_REFUSAL: Duration = Duration::from_secs(15 * 60);
 const IDLE_FOR_SECS: f64 = 2.0 * 60.0;
 
 /// Where an automatic update stands, for Settings.
@@ -131,6 +134,14 @@ pub fn start(cx: &mut App) {
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut due = Instant::now() + FIRST_CHECK;
+        // The last install was refused: say why, and don't quit again
+        // every minute while nothing has changed.
+        if let Some(error) = updater::take_failed_install() {
+            eprintln!("[billable] last update didn't install: {error}");
+            let version = updater::cached().and_then(|s| s.latest_version).unwrap_or_else(|| "the update".into());
+            set_note(Some(Note::Failed { version, error }), cx);
+            due = Instant::now() + AFTER_REFUSAL;
+        }
         let mut was_on = cx.update(|cx| enabled(cx));
         loop {
             cx.background_executor().timer(TICK).await;
@@ -174,6 +185,8 @@ pub fn start(cx: &mut App) {
             let install = cx.update(|cx| updater::install(url, |_, _| {}, cx));
             if let Err(e) = install.await {
                 eprintln!("[billable] automatic update failed: {e:#}");
+                // A refusal is found before anything downloads or quits, so
+                // looking again each minute picks up the switch soon after.
                 set_note(Some(Note::Failed { version, error: format!("{e}") }), cx);
                 due = Instant::now() + WHILE_WAITING;
             }
