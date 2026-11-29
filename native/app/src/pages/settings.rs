@@ -50,7 +50,7 @@ const ROUNDING: [(&str, &str); 4] = [
     ("30", "Round up to 30 minutes"),
 ];
 /// utils/contentHq.ts `CONTENT_HQ_DEFAULT_URL`
-const CONTENT_HQ_DEFAULT_URL: &str = "https://content-hq-live.vercel.app";
+const CONTENT_HQ_DEFAULT_URL: &str = "https://feedhq.app";
 
 /// The settings keys this page edits, in the order they're saved.
 const KEYS: [&str; 12] = [

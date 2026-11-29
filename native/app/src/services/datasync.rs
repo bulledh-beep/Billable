@@ -144,20 +144,19 @@ pub fn device_id() -> String {
     datasync::device_id(&billable_core::profiles::user_data_dir())
 }
 
-/// JavaScript that sets the view's Billable cookies, for the page's origin.
-/// `if_unset` leaves an existing `billable_linked` alone: the view's start-up
-/// script runs on every page, and must not put back a value from before.
-pub fn cookie_script(origin: &str, secure: bool, linked: bool, if_unset: bool) -> String {
-    let flags = format!("; path=/; max-age=31536000; samesite=lax{}", if secure { "; secure" } else { "" });
-    let set_linked = format!("document.cookie='billable_linked={}{flags}'", if linked { 1 } else { 0 });
-    let set_linked = if if_unset {
-        format!("if(document.cookie.indexOf('billable_linked=')<0){{{set_linked}}}")
-    } else {
-        set_linked
-    };
+/// JavaScript that sets `billable_linked` on FeedHQ's pages: whether this
+/// Mac has its FeedHQ connection, so FeedHQ connects a Mac that doesn't.
+/// `if_unset` leaves an existing value alone: the view's start-up script
+/// runs on every page, and must not put back a value from before.
+pub fn linked_script(origins: &[String], linked: bool, if_unset: bool) -> String {
+    let set = format!(
+        "document.cookie='billable_linked={}; path=/; max-age=31536000; samesite=lax'+(location.protocol==='https:'?'; secure':'')",
+        if linked { 1 } else { 0 }
+    );
+    let set = if if_unset { format!("if(document.cookie.indexOf('billable_linked=')<0){{{set}}}") } else { set };
     format!(
-        "try{{if(location.origin==={origin:?}){{document.cookie='billable_device={}{flags}';{set_linked}}}}}catch(e){{}}",
-        device_id(),
+        "try{{if({}.includes(location.origin)){{{set}}}}}catch(e){{}}",
+        serde_json::to_string(origins).unwrap_or_else(|_| "[]".into())
     )
 }
 
@@ -187,10 +186,9 @@ fn loop_step(cx: &mut App) {
     // Keep the view's cookies in step with the connection.
     let is_linked = linked();
     if with(|r| r.linked_cookie) != Some(is_linked) {
-        if let Some(origin) = phone::content_hq_origin(cx) {
-            if crate::shell::content_hq::script(&cookie_script(&origin, origin.starts_with("https"), is_linked, false)) {
-                with(|r| r.linked_cookie = Some(is_linked));
-            }
+        let origins = crate::shell::content_hq::site_origins(&crate::shell::content_hq::home_url(cx));
+        if crate::shell::content_hq::script(&linked_script(&origins, is_linked, false)) {
+            with(|r| r.linked_cookie = Some(is_linked));
         }
     }
 

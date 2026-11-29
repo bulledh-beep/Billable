@@ -218,8 +218,8 @@ fn delivery_script(messages: &[String]) -> String {
 /// FeedHQ's own page is the one showing (not its Supabase sign-in or
 /// anything else the view may be on).
 fn page_is_home(cx: &App) -> bool {
-    let home = origin_of(&content_hq::home_url(cx));
-    home.is_some() && content_hq::page_url().and_then(|u| origin_of(&u)) == home
+    let home = content_hq::home_url(cx);
+    content_hq::page_url().is_some_and(|u| content_hq::on_site(&u, &home))
 }
 
 /// Show the folder (or file) picker; its answer goes back to the engine.
