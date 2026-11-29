@@ -58,8 +58,9 @@ PLIST
 # Signed with Billable's own certificate, so the app's designated requirement
 # is the same in every build and macOS keeps Full Disk Access, Accessibility
 # and the rest across updates. (Ad-hoc signing ties each grant to one build's
-# hash, so every update looked like a new app.) The certificate is
-# self-signed; the private key is the BILLABLE_SIGNING_P12 secret.
+# hash, so every update looks like a new app.) The certificate is
+# self-signed; its private key would be the BILLABLE_SIGNING_P12 secret.
+# Without that secret the app is signed ad-hoc, as before.
 SIGN_SHA1=${BILLABLE_SIGNING_SHA1:-2B934FC722652D3B5CE2B88A853652358B9321B4}
 REQUIREMENT="designated => identifier \"com.billable.app\" and certificate leaf = H\"$SIGN_SHA1\""
 if [[ -n "${BILLABLE_SIGNING_P12:-}" ]]; then

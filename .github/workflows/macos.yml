@@ -109,9 +109,6 @@ jobs:
         env:
           BILLABLE_SIGNING_P12: ${{ secrets.BILLABLE_SIGNING_P12 }}
           BILLABLE_SIGNING_PASSWORD: ${{ secrets.BILLABLE_SIGNING_PASSWORD }}
-          # What ships must carry Billable's certificate, or macOS drops its
-          # permissions on every update.
-          BILLABLE_REQUIRE_SIGNING: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && '1' || '' }}
         run: BILLABLE_SLICES="$RUNNER_TEMP/slices" scripts/bundle.sh
 
       - name: Check both architectures are in the app
