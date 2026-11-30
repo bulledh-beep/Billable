@@ -257,7 +257,7 @@ pub fn perform(tool: &str, args: &Value) -> Result<Vec<Value>, String> {
 pub use mac::{access, front_app, key as press_key, request_control, request_screen, type_text};
 /// For taking over the browser (`takeover.rs`): Chrome's window, a picture
 /// of part of the screen, and input at display points.
-pub use mac::{bring_chrome, capture_region, chrome_window, drag_to, hold_display_awake, main_display, narrow_chrome, press_at, release_at, restore_chrome, scroll_at, tap_at};
+pub use mac::{bring_chrome, capture_region, show_chrome_tab, chrome_window, drag_to, hold_display_awake, main_display, narrow_chrome, press_at, release_at, restore_chrome, scroll_at, tap_at};
 
 /// A part of the main display, in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -784,6 +784,38 @@ mod mac {
         bytes
     }
 
+    /// The tab the chat was working in, in front: Claude in Chrome often
+    /// works in a tab or window that isn't the one showing. The last tab on
+    /// `site` wins; without one, the last ordinary web page.
+    pub fn show_chrome_tab(site: Option<&str>) {
+        let want = site.map(|s| s.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").replace(['"', '\\'], "")).filter(|s| !s.is_empty()).unwrap_or_default();
+        let script = format!(
+            "tell application \"Google Chrome\"\n\
+             set want to \"{want}\"\n\
+             set bw to missing value\n\
+             set bi to 0\n\
+             repeat with w in windows\n\
+             set i to 0\n\
+             repeat with t in tabs of w\n\
+             set i to i + 1\n\
+             set u to URL of t\n\
+             if (want is not \"\" and u contains want) or (want is \"\" and u starts with \"http\") then\n\
+             set bw to contents of w\n\
+             set bi to i\n\
+             end if\n\
+             end repeat\n\
+             end repeat\n\
+             if bw is not missing value then\n\
+             set active tab index of bw to bi\n\
+             set index of bw to 1\n\
+             end if\n\
+             activate\n\
+             end tell"
+        );
+        let _ = run_with_timeout(Command::new("/usr/bin/osascript").args(["-e", &script]), Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
     /// Chrome to the front, so what you see is what you tap.
     pub fn bring_chrome() {
         let _ = run_with_timeout(Command::new("/usr/bin/open").args(["-a", "Google Chrome"]), Duration::from_secs(10));
@@ -903,6 +935,7 @@ mod mac {
         Err(NO.into())
     }
     pub fn bring_chrome() {}
+    pub fn show_chrome_tab(_: Option<&str>) {}
     pub fn narrow_chrome(_: f64) -> Option<super::Region> {
         None
     }

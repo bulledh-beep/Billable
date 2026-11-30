@@ -67,7 +67,7 @@ They get a text with a link that opens this browser live on their phone, where t
 Get the page to the step that needs them first. Afterwards, look at the page again before carrying on. Never use it for card or payment details.",
         "inputSchema": {"type": "object", "properties": {
             "reason": {"type": "string", "description": "What they need to do, in a few plain words, e.g. \"Solve the CAPTCHA on bestbuy.ca\" or \"Type the code Amazon texted you\"."},
-            "site": {"type": "string", "description": "The site, e.g. bestbuy.ca."}
+            "site": {"type": "string", "description": "The site the page is on, e.g. bestbuy.ca. Billable brings that tab to the front for them."}
         }, "required": ["reason"]}
     })
 }
@@ -76,6 +76,8 @@ Get the page to the step that needs them first. Afterwards, look at the page aga
 pub trait Screen: Send {
     /// Before the first picture: Chrome to the front, the display on.
     fn prepare(&mut self) {}
+    /// The chat's page in front (its site, if it said).
+    fn focus(&mut self, _site: Option<&str>) {}
     /// The part of the screen to show (Chrome's window).
     fn region(&mut self) -> Region;
     fn capture(&mut self, r: Region) -> Result<Vec<u8>, String>;
@@ -102,6 +104,11 @@ impl Screen for MacScreen {
     fn prepare(&mut self) {
         self.awake = computer::hold_display_awake();
         computer::bring_chrome();
+    }
+
+    fn focus(&mut self, site: Option<&str>) {
+        computer::show_chrome_tab(site);
+        self.region = None;
     }
 
     fn region(&mut self) -> Region {
@@ -290,6 +297,7 @@ pub fn run_with(origin: &str, token: &str, thread: &str, args: &Value, stop: &At
     let id = made.get("id").and_then(Value::as_str).filter(|i| i.len() <= 64 && i.chars().all(|c| c.is_ascii_hexdigit() || c == '-')).ok_or("FeedHQ didn't make the link.")?.to_string();
     let url = format!("{origin}/api/agents/takeover/{id}/mac");
     screen.prepare();
+    screen.focus(site.as_deref());
     let outcome = check_in(&agent, &url, token, stop, screen);
     screen.finish();
     if outcome == Outcome::Ended && stop.load(Ordering::SeqCst) {
