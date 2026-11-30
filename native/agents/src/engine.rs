@@ -294,6 +294,19 @@ impl RemoteEngine for Engine {
 
 // ---------- State ----------
 
+/// A job on a Console API key (see `Engine::api_jobs`).
+struct ApiJob {
+    key: String,
+    team: bool,
+}
+
+/// "feedhq.app" from "https://feedhq.app/…".
+fn host_of(origin: &str) -> Option<String> {
+    let rest = origin.split_once("://").map_or(origin, |(_, r)| r);
+    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("").trim().to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
 struct Turn {
     id: String,
     agent: String,
@@ -453,6 +466,10 @@ struct State {
     /// Make jobs started by text on a Mac nobody sits at: nothing in them
     /// waits for a person (a step that would ask is turned down).
     unattended: HashSet<String>,
+    /// Jobs FeedHQ said run on a Console API key, not the person's Claude
+    /// plan (texting.rs `start_billing`), and whether each is a teammate's
+    /// (fenced: Claude Code's sandbox, nothing read outside its folder).
+    api_jobs: HashMap<String, ApiJob>,
     /// What [`Engine::status`] reads (the menu bar).
     shared_status: Arc<Mutex<AgentsStatus>>,
 }
@@ -594,6 +611,7 @@ impl State {
             schedules: Vec::new(),
             keeper: crate::keeper::Keeper::default(),
             unattended: HashSet::new(),
+            api_jobs: HashMap::new(),
             shared_status: Arc::default(),
         }
     }
@@ -1371,8 +1389,11 @@ impl State {
     fn text_job(&mut self, title: &str, prompt: &str, how: &crate::texting::JobHow) -> Result<String, String> {
         // Chrome is Claude Code's: a browser job doesn't fall back to Codex.
         let make = how.kind.as_deref() == Some("make");
-        let agents: &[&str] = if how.browser || make || how.model.is_some() { &["claude"] } else { &["claude", "codex"] };
-        let Some(agent) = agents.iter().find_map(|id| self.agents.iter().find(|a| a.id == *id && a.installed && a.signed_in)).cloned() else {
+        // A job on the API key runs only in Claude Code (Codex would be the person's ChatGPT plan).
+        let agents: &[&str] = if how.api_key.is_some() || how.browser || make || how.model.is_some() { &["claude"] } else { &["claude", "codex"] };
+        // On the API key it needn't be signed in: the key is what pays.
+        let on_api = how.api_key.is_some();
+        let Some(agent) = agents.iter().find_map(|id| self.agents.iter().find(|a| a.id == *id && a.installed && (a.signed_in || on_api))).cloned() else {
             // It may have been installed or signed in since Billable looked:
             // look again, so the next try (texting.rs) sees it.
             self.refresh_agents(None);
@@ -1403,6 +1424,9 @@ impl State {
         let id = made["thread"]["id"].as_str().unwrap_or_default().to_string();
         if make {
             self.unattended.insert(id.clone());
+        }
+        if let Some(key) = &how.api_key {
+            self.api_jobs.insert(id.clone(), ApiJob { key: key.clone(), team: how.team });
         }
         if how.browser {
             self.set_browser(&id, true);
@@ -1737,12 +1761,17 @@ impl State {
         let (notes, read_only) = self.notes_for(thread);
         let coordinator = self.store.thread(thread).ok().flatten().is_some_and(|t| t.role == Some(ThreadRole::Orchestrator));
         let chrome = !read_only && self.browser_on(thread);
-        let launch = claude::Launch { model, effort, resume: session, mcp_url: self.mcp_url(), orchestrate_url: self.orchestrate_url(thread), notes, read_only, coordinator, chrome };
+        let api = self.api_jobs.get(thread);
+        let api_key = api.map(|j| j.key.clone());
+        // A teammate's job: in Claude Code's sandbox, network only to FeedHQ (to hand its files back), never Chrome.
+        let fence = api.filter(|j| j.team).map(|_| claude::Fence { cwd: cwd.to_path_buf(), domains: host_of(&self.cfg.feedhq_origin).into_iter().collect() });
+        let chrome = chrome && fence.is_none();
+        let launch = claude::Launch { model, effort, resume: session, mcp_url: self.mcp_url(), orchestrate_url: self.orchestrate_url(thread), notes, read_only, coordinator, chrome, api_key, fence };
         // A changed memory or seat starts a fresh process (the session resumes).
         let reuse = self.claude.get_mut(thread).is_some_and(|r| {
             let l = &r.session.launch;
             let same =
-                l.model == launch.model && l.effort == launch.effort && l.mcp_url == launch.mcp_url && l.orchestrate_url == launch.orchestrate_url && l.notes == launch.notes && l.read_only == launch.read_only && l.coordinator == launch.coordinator && l.chrome == launch.chrome;
+                l.model == launch.model && l.effort == launch.effort && l.mcp_url == launch.mcp_url && l.orchestrate_url == launch.orchestrate_url && l.notes == launch.notes && l.read_only == launch.read_only && l.coordinator == launch.coordinator && l.chrome == launch.chrome && l.api_key == launch.api_key && l.fence == launch.fence;
             same && r.session.alive()
         });
         if !reuse {
@@ -2137,8 +2166,9 @@ impl State {
         // A make job nobody watches: no questions or plans, and nothing the
         // mode would ask about; it decides for itself or goes without.
         if self.unattended.contains(thread) {
+            let fenced = self.api_jobs.get(thread).is_some_and(|j| j.team);
             let allowed = !matches!(name, "AskUserQuestion" | "EnterPlanMode" | "ExitPlanMode")
-                && self.work_dir(thread).is_ok_and(|cwd| guard::verdict(Mode::Auto, name, input, &cwd) == guard::Verdict::Allow);
+                && self.work_dir(thread).is_ok_and(|cwd| guard::verdict(Mode::Auto, name, input, &cwd) == guard::Verdict::Allow && (!fenced || guard::fenced_allows(name, input, &cwd)));
             let a = OpenApproval { thread: thread.to_string(), native, agent, item_id };
             return self.answer_agent(&a, if allowed { Decision::Allow } else { Decision::Deny });
         }

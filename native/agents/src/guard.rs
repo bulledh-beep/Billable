@@ -42,6 +42,23 @@ pub fn verdict(mode: Mode, tool: &str, input: &Value, cwd: &Path) -> Verdict {
     }
 }
 
+/// A teammate's fenced job (on top of its mode): the file tools may only
+/// touch its own folder, and nothing else that reaches outside it (Chrome,
+/// other MCP servers) goes. Its shell commands are kept in by Claude Code's
+/// sandbox.
+pub fn fenced_allows(tool: &str, input: &Value, cwd: &Path) -> bool {
+    match tool {
+        "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "Glob" | "Grep" | "LS" => {
+            let path = s(input, "file_path").or_else(|| s(input, "notebook_path")).or_else(|| s(input, "path"));
+            path.is_none_or(|p| inside(cwd, p))
+        }
+        "Bash" | "WebSearch" | "WebFetch" | "TodoWrite" | "Task" | "Agent" => true,
+        // FeedHQ's connector is how a make reports; nothing else outside.
+        name if name.starts_with("mcp__feedhq__") => true,
+        _ => false,
+    }
+}
+
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
@@ -419,4 +436,17 @@ mod tests {
         assert_eq!(v(Mode::Trusted, "mcp__x__getAndDeleteThing", json!({})), Verdict::Ask);
         assert_eq!(v(Mode::Trusted, "mcp__x__createTask", json!({})), Verdict::Ask);
     }
+
+    #[test]
+    fn a_fenced_job_stays_in_its_folder() {
+        let cwd = Path::new("/Users/todd/FeedHQ/Made/flyer");
+        assert!(fenced_allows("Read", &json!({"file_path": "/Users/todd/FeedHQ/Made/flyer/a.png"}), cwd));
+        assert!(!fenced_allows("Read", &json!({"file_path": "/Users/todd/Library/Messages/chat.db"}), cwd));
+        assert!(!fenced_allows("Read", &json!({"file_path": "/Users/todd/.ssh/id_ed25519"}), cwd));
+        assert!(!fenced_allows("Grep", &json!({"pattern": "x", "path": "/Users/todd"}), cwd));
+        assert!(fenced_allows("Bash", &json!({"command": "sips -Z 1080 a.png"}), cwd));
+        assert!(!fenced_allows("mcp__claude-in-chrome__navigate", &json!({}), cwd));
+        assert!(!fenced_allows("mcp__billable__hand_browser_to_person", &json!({}), cwd));
+    }
+
 }

@@ -59,6 +59,27 @@ pub struct JobHow {
     pub model: Option<String>,
     /// A short name for a make job's folder.
     pub folder: Option<String>,
+    /// How it's paid. `None`: on the person's own signed-in Claude Code
+    /// (FeedHQ's `billing: "subscription"`). `Some(key)`: on that Console API
+    /// key (`billing: "api"`), never the subscription.
+    pub api_key: Option<String>,
+    /// A teammate's job: fenced into its folder (Claude Code's sandbox, no
+    /// reads outside it, no Chrome), always on the API key.
+    pub team: bool,
+}
+
+/// How a start from FeedHQ is paid, or why it can't run. A start that
+/// doesn't say is refused: nothing goes on the subscription by default.
+pub fn start_billing(job: &Value) -> Result<(Option<String>, bool), String> {
+    let team = job.get("team").and_then(Value::as_bool).unwrap_or(false);
+    match job.get("billing").and_then(Value::as_str) {
+        Some("subscription") if !team => Ok((None, false)),
+        Some("api") | Some("subscription") => {
+            let key = job.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|k| k.starts_with("sk-ant-") && k.len() > 20 && !k.contains(char::is_whitespace));
+            key.map(|k| (Some(k.to_string()), team)).ok_or_else(|| "This job runs on the API and came without a key, so it didn't start.".to_string())
+        }
+        _ => Err("This job didn't say how it's paid, so it didn't start. Update FeedHQ and Billable.".to_string()),
+    }
 }
 
 /// A folder under `base` named for `slug` that doesn't exist yet
@@ -381,6 +402,8 @@ impl Run {
         // How the last tapback went, told to FeedHQ ("ok", "needs_accessibility", "unavailable").
         let mut tapbacks: Option<&'static str> = None;
         let mut failures = 0u32;
+        // Stops every send when far too many go out with nobody texting in.
+        let mut breaker = crate::breaker::SendBreaker::default();
         let mut last_problem: Option<String> = None;
         // Claim texting once, at the first check-in after the switch went on.
         let mut claim = false;
@@ -402,6 +425,9 @@ impl Run {
             if let (true, Some(_)) = (enabled, &saved.handle) {
                 match self.messages.read(&saved.senders(), saved.after) {
                     Ok((got, top)) => {
+                        if !got.is_empty() {
+                            breaker.inbound(Instant::now());
+                        }
                         inbound = got;
                         newest = Some(top.max(saved.after.unwrap_or(0)));
                     }
@@ -581,6 +607,7 @@ impl Run {
                     .map(|list| list.iter().take(MAX_FILES).filter_map(|f| Some((f.get("url")?.as_str()?.to_string(), f.get("name").and_then(Value::as_str).unwrap_or("file").to_string()))).collect())
                     .unwrap_or_default();
                 let result = match (&to, enabled) {
+                    (Some(_), true) if !breaker.allow(Instant::now()) => Err(crate::breaker::TRIPPED.to_string()),
                     (Some(h), true) => self.send_out(h, text, id, &files),
                     _ => Err("Texting is off.".to_string()),
                 };
@@ -599,8 +626,19 @@ impl Run {
                 }
                 let title = job.get("title").and_then(Value::as_str).unwrap_or("");
                 let prompt = job.get("prompt").and_then(Value::as_str).unwrap_or(title);
+                let (api_key, team) = match start_billing(&job) {
+                    Ok(paid) => paid,
+                    Err(e) => {
+                        done_starts.insert(id.to_string());
+                        start_errors.push(json!({ "messageId": id, "error": e }));
+                        continue;
+                    }
+                };
                 let how = JobHow {
-                    browser: job.get("browser").and_then(Value::as_bool).unwrap_or(false),
+                    api_key,
+                    team,
+                    // A teammate's job never drives Chrome.
+                    browser: !team && job.get("browser").and_then(Value::as_bool).unwrap_or(false),
                     mode: job.get("mode").and_then(Value::as_str).map(str::to_string),
                     kind: job.get("kind").and_then(Value::as_str).map(str::to_string),
                     model: job.get("model").and_then(Value::as_str).map(str::to_string),
@@ -769,7 +807,11 @@ fn save(path: &Path, saved: &Saved) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, serde_json::to_string(saved).unwrap_or_default());
+    // Written beside it, then moved into place: a crash mid-write can't leave half a file.
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, serde_json::to_string(saved).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -1288,6 +1330,25 @@ pub fn read_chat_db_opts(db: &Path, handles: &[String], after: Option<i64>, file
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_says_how_its_paid_or_doesnt_run() {
+        let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+        // The owner's own: his signed-in Claude Code.
+        assert_eq!(start_billing(&json!({"billing":"subscription"})), Ok((None, false)));
+        // On the API: the key, never the subscription.
+        assert_eq!(start_billing(&json!({"billing":"api","apiKey":key})), Ok((Some(key.to_string()), false)));
+        assert_eq!(start_billing(&json!({"billing":"api","apiKey":key,"team":true})), Ok((Some(key.to_string()), true)));
+        // A teammate's job can never be on the subscription, whatever it says.
+        assert_eq!(start_billing(&json!({"billing":"subscription","apiKey":key,"team":true})), Ok((Some(key.to_string()), true)));
+        assert!(start_billing(&json!({"billing":"subscription","team":true})).is_err());
+        // No key, a bad key, or no billing at all: refused.
+        assert!(start_billing(&json!({"billing":"api"})).is_err());
+        assert!(start_billing(&json!({"billing":"api","apiKey":"sk-ant-x"})).is_err());
+        assert!(start_billing(&json!({"billing":"api","apiKey":"not a key at all, nope"})).is_err());
+        assert!(start_billing(&json!({})).is_err());
+        assert!(start_billing(&json!({"billing":"free"})).is_err());
+    }
     use crate::http::{read_request, write_response};
     use std::{io::BufReader, net::TcpListener, time::Instant};
 
@@ -1526,7 +1587,7 @@ mod tests {
                     1 => {
                         // The person texts after texting was switched on.
                         ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new(), files: vec![], chat: None });
-                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto","kind":"make","model":"sonnet","folder":"beach-carousel"}],"nextPollSeconds":5})
+                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto","kind":"make","model":"sonnet","folder":"beach-carousel","billing":"subscription"}],"nextPollSeconds":5})
                     }
                     2 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[],"nextPollSeconds":5}),
                     _ => {
@@ -1563,7 +1624,7 @@ mod tests {
         assert_eq!(bodies[3]["inbound"], json!([]));
         assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
         // An errand: Chrome on, in the mode FeedHQ asked for.
-        assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()), kind: Some("make".into()), model: Some("sonnet".into()), folder: Some("beach-carousel".into()) }]);
+        assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()), kind: Some("make".into()), model: Some("sonnet".into()), folder: Some("beach-carousel".into()), api_key: None, team: false }]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1596,9 +1657,9 @@ mod tests {
                 }
                 // FeedHQ hands both out on every check-in until it hears.
                 let reply = json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[],"nextPollSeconds":1,"starts":[
-                    {"messageId":"00000000-0000-0000-0000-0000000000a1","title":"dog","prompt":"A picture of a dog","kind":"make"},
-                    {"messageId":"00000000-0000-0000-0000-0000000000a2","title":"slow","prompt":"Slow"},
-                    {"messageId":"00000000-0000-0000-0000-0000000000a3","title":"never","prompt":"Never"}]});
+                    {"messageId":"00000000-0000-0000-0000-0000000000a1","title":"dog","prompt":"A picture of a dog","kind":"make","billing":"subscription"},
+                    {"messageId":"00000000-0000-0000-0000-0000000000a2","title":"slow","prompt":"Slow","billing":"subscription"},
+                    {"messageId":"00000000-0000-0000-0000-0000000000a3","title":"never","prompt":"Never","billing":"subscription"}]});
                 write_response(&mut w, 200, &[("Content-Type", "application/json")], reply.to_string().as_bytes(), false).unwrap();
             }
         });
@@ -1893,7 +1954,7 @@ mod tests {
                 } else {
                     json!({"ok":true,"enabled":true,"textingMac":"elsewhere","handledBy":"Mac mini","handle":"+15551234567",
                         "outbound":[{"id":"00000000-0000-0000-0000-000000000009","body":"Should not go"}],
-                        "starts":[{"messageId":"00000000-0000-0000-0000-0000000000bb","title":"No","prompt":"No"}]})
+                        "starts":[{"messageId":"00000000-0000-0000-0000-0000000000bb","title":"No","prompt":"No","billing":"subscription"}]})
                 };
                 write_response(&mut w, 200, &[("Content-Type", "application/json")], reply.to_string().as_bytes(), false).unwrap();
             }
