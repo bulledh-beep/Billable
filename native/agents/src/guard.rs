@@ -3,7 +3,7 @@
 //!
 //! - Ask: everything the agent asks about comes to the person.
 //! - Edits: file edits inside the chat's folder go ahead.
-//! - Trusted: plus the web, read-only tools and commands on the safe list;
+//! - Trusted: plus the web (Claude in Chrome too), read-only tools and commands on the safe list;
 //!   anything that can't be undone (deleting, pushing, sending, posting,
 //!   anything outside the folder) still asks.
 //! - Auto: everything goes ahead except the hard stops: edits outside the
@@ -104,6 +104,9 @@ fn trusted(tool: &str, input: &Value, cwd: &Path) -> bool {
     match tool {
         "Read" | "Grep" | "Glob" | "LS" | "NotebookRead" | "WebSearch" | "WebFetch" | "TodoWrite" | "TodoRead" | "ExitPlanMode" | "BashOutput" => true,
         "Bash" | "shell" | "commandExecution" => command_of(input).is_some_and(|c| safe_command(&c, cwd)),
+        // Chrome is on only when the person turned it on (or the message
+        // asked for a site): browsing in it is the web, like WebFetch.
+        name if name.starts_with("mcp__claude-in-chrome__") => true,
         name if name.starts_with("mcp__") => safe_mcp(name),
         _ => false,
     }
@@ -413,6 +416,9 @@ mod tests {
     #[test]
     fn mcp_tools() {
         assert_eq!(v(Mode::Trusted, "mcp__feedhq__search_content", json!({})), Verdict::Allow);
+        assert_eq!(v(Mode::Trusted, "mcp__claude-in-chrome__navigate", json!({"url": "https://a.com"})), Verdict::Allow);
+        assert_eq!(v(Mode::Trusted, "mcp__claude-in-chrome__computer", json!({"action": "left_click"})), Verdict::Allow);
+        assert_eq!(v(Mode::Edits, "mcp__claude-in-chrome__navigate", json!({})), Verdict::Ask);
         assert_eq!(v(Mode::Trusted, "mcp__resolve__get_thumbnails", json!({})), Verdict::Allow);
         assert_eq!(v(Mode::Trusted, "mcp__feedhq__publish_post", json!({})), Verdict::Ask);
         assert_eq!(v(Mode::Trusted, "mcp__resolve__run_script_unsafe", json!({})), Verdict::Ask);
