@@ -176,7 +176,11 @@ impl Screen for MacScreen {
         if r.w < 100.0 || r.h < 100.0 {
             return Err("Chrome isn't open on the Mac.".into());
         }
-        computer::capture_region(r, LONG_SIDE, QUALITY)
+        // ScreenCaptureKit, just Chrome's window, when this Mac has it.
+        match crate::shot::capture(r, LONG_SIDE, QUALITY as u8) {
+            Some(shot) => shot,
+            None => computer::capture_region(r, LONG_SIDE, QUALITY),
+        }
     }
 
     fn play(&mut self, r: Region, input: &Value) -> Result<(), String> {
@@ -376,6 +380,129 @@ pub fn run_with(origin: &str, token: &str, thread: &str, args: &Value, stop: &At
     Ok(outcome)
 }
 
+/// The direct link to the phone (rtc.rs), once it offers one: pictures go
+/// straight to it as they change and its taps come straight back, while the
+/// check-in with FeedHQ slows to once a second for the takeover's state.
+#[derive(Default)]
+pub(crate) struct Direct {
+    link: Option<crate::rtc::Link>,
+    answered: Option<String>,
+    reply: Option<Value>,
+    last: Option<u64>,
+    sent_at: Option<Instant>,
+    /// Taps that came before Billable heard they'd taken control.
+    held: Vec<Value>,
+}
+
+impl Direct {
+    /// Into the check-in: that this Mac can link, and its answer to an offer.
+    pub(crate) fn tell(&mut self, body: &mut Value) {
+        body["rtc"] = json!(true);
+        if let Some(r) = self.reply.take() {
+            body["rtcAnswer"] = r;
+        }
+    }
+
+    /// From the check-in's answer: a new offer from the phone.
+    pub(crate) fn heard(&mut self, answer: &Value) {
+        let Some(o) = answer.get("rtcOffer") else {
+            return;
+        };
+        let (Some(id), Some(sdp)) = (
+            o.get("id").and_then(Value::as_str),
+            o.get("sdp").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        if self.answered.as_deref() == Some(id) {
+            return;
+        }
+        self.answered = Some(id.to_string());
+        match crate::rtc::Link::answer(sdp) {
+            Ok((link, sdp)) => {
+                self.link = Some(link);
+                self.last = None;
+                self.reply = Some(json!({ "id": id, "sdp": sdp }));
+            }
+            Err(e) => {
+                eprintln!("takeover: no direct link: {e}");
+                self.reply = Some(json!({ "id": id, "error": e }));
+            }
+        }
+    }
+
+    /// Connected to the phone now.
+    pub(crate) fn up(&mut self) -> bool {
+        if self.link.as_ref().is_some_and(|l| l.dead()) {
+            self.link = None;
+        }
+        self.link.as_ref().is_some_and(|l| l.open())
+    }
+
+    /// Still answering an offer (don't nap long between check-ins).
+    pub(crate) fn connecting(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| !l.open() && !l.dead())
+    }
+
+    /// For up to `d`: pictures to the phone as they change, and its inputs
+    /// played as they come when `play` (else kept until it is, and this
+    /// returns so the check-in can hear that they took control).
+    pub(crate) fn run(
+        &mut self,
+        d: Duration,
+        screen: &mut dyn Screen,
+        region: &mut Region,
+        play: bool,
+        stop: &AtomicBool,
+    ) {
+        let until = Instant::now() + d;
+        if !play {
+            self.held.truncate(50);
+        } else {
+            for input in std::mem::take(&mut self.held) {
+                if let Err(e) = screen.play(*region, &input) {
+                    eprintln!("takeover: {e}");
+                }
+            }
+        }
+        while Instant::now() < until && !stop.load(Ordering::SeqCst) && self.up() {
+            let Some(link) = self.link.as_ref() else {
+                break;
+            };
+            let inputs = link.inputs();
+            let acted = !inputs.is_empty();
+            if !play && acted {
+                self.held.extend(inputs);
+                return;
+            }
+            for input in inputs {
+                if let Err(e) = screen.play(*region, &input) {
+                    eprintln!("takeover: {e}");
+                }
+            }
+            *region = screen.region();
+            if let Ok(jpeg) = screen.capture(*region) {
+                let h = hash(&jpeg);
+                // The same picture again only now and then, as a sign of life.
+                if self.last != Some(h)
+                    || self
+                        .sent_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                {
+                    let (w, hgt) =
+                        computer::jpeg_size(&jpeg).unwrap_or((region.w as u32, region.h as u32));
+                    link.send(jpeg, w, hgt);
+                    self.last = Some(h);
+                    self.sent_at = Some(Instant::now());
+                }
+            }
+            if !acted {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+}
+
 fn check_in(agent: &ureq::Agent, url: &str, token: &str, stop: &AtomicBool, screen: &mut dyn Screen) -> Outcome {
     let mut ack: i64 = 0;
     let mut last_hash: Option<u64> = None;
@@ -383,6 +510,7 @@ fn check_in(agent: &ureq::Agent, url: &str, token: &str, stop: &AtomicBool, scre
     let mut live = false;
     let mut offline_since: Option<Instant> = None;
     let mut region = screen.region();
+    let mut direct = Direct::default();
     loop {
         if stop.load(Ordering::SeqCst) {
             return Outcome::Ended;
@@ -390,7 +518,10 @@ fn check_in(agent: &ureq::Agent, url: &str, token: &str, stop: &AtomicBool, scre
         // A new picture while they're looking; before that, every few
         // seconds, so the page opens on a fresh one.
         let mut body = json!({ "ack": ack });
-        if live || last_sent.elapsed() >= Duration::from_secs(3) {
+        direct.tell(&mut body);
+        // Over the direct link, pictures go to FeedHQ only every few seconds.
+        let linked = direct.up();
+        if (live && !linked) || last_sent.elapsed() >= Duration::from_secs(3) {
             region = screen.region();
             match screen.capture(region) {
                 Ok(jpeg) => {
@@ -425,6 +556,7 @@ fn check_in(agent: &ureq::Agent, url: &str, token: &str, stop: &AtomicBool, scre
             }
         };
         offline_since = None;
+        direct.heard(&answer);
         for input in answer.get("inputs").and_then(Value::as_array).into_iter().flatten() {
             let n = input.get("n").and_then(Value::as_i64).unwrap_or(0);
             if n <= ack {
@@ -449,7 +581,11 @@ fn check_in(agent: &ureq::Agent, url: &str, token: &str, stop: &AtomicBool, scre
             }
             _ => live = false,
         }
-        nap(if live { Duration::from_millis(120) } else { Duration::from_millis(1500) }, stop);
+        if direct.up() {
+            direct.run(Duration::from_secs(1), screen, &mut region, true, stop);
+        } else {
+            nap(if live || direct.connecting() { Duration::from_millis(120) } else { Duration::from_millis(1500) }, stop);
+        }
     }
 }
 

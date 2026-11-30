@@ -110,6 +110,7 @@ pub fn watch_with(origin: &str, token: &str, id: &str, stop: &AtomicBool, screen
     // The display on (a headless Mac's sleeps) and Chrome in front.
     screen.prepare();
     let mut region = screen.region();
+    let mut direct = takeover::Direct::default();
     let end = loop {
         // Stopped from outside only counts while just watching: once they
         // have it, it ends when they hand it back.
@@ -117,8 +118,12 @@ pub fn watch_with(origin: &str, token: &str, id: &str, stop: &AtomicBool, screen
             break WatchEnd::Over;
         }
         let mut body = json!({ "ack": ack });
+        direct.tell(&mut body);
         region = screen.region();
-        match screen.capture(region) {
+        // Over the direct link, pictures go to FeedHQ only every few seconds.
+        let linked = direct.up();
+        let capture = if linked && last_sent.elapsed() < Duration::from_secs(3) { Err(String::new()) } else { screen.capture(region) };
+        match capture {
             Ok(jpeg) => {
                 let h = takeover::hash(&jpeg);
                 if last_hash != Some(h) || last_sent.elapsed() >= Duration::from_secs(10) {
@@ -130,7 +135,8 @@ pub fn watch_with(origin: &str, token: &str, id: &str, stop: &AtomicBool, screen
                     last_sent = Instant::now();
                 }
             }
-            Err(e) => body["problem"] = json!(e),
+            Err(e) if !e.is_empty() => body["problem"] = json!(e),
+            Err(_) => {}
         }
         let answer = match takeover::post(&agent, &url, token, &body) {
             Ok((200, v)) => v,
@@ -147,6 +153,7 @@ pub fn watch_with(origin: &str, token: &str, id: &str, stop: &AtomicBool, screen
             }
         };
         offline_since = None;
+        direct.heard(&answer);
         if live {
             for input in answer.get("inputs").and_then(Value::as_array).into_iter().flatten() {
                 let n = input.get("n").and_then(Value::as_i64).unwrap_or(0);
@@ -184,7 +191,11 @@ pub fn watch_with(origin: &str, token: &str, id: &str, stop: &AtomicBool, screen
                 break WatchEnd::Quiet;
             }
         }
-        takeover::nap(if live { Duration::from_millis(120) } else { Duration::from_millis(450) }, if live { &NEVER } else { stop });
+        if direct.up() {
+            direct.run(Duration::from_secs(1), screen, &mut region, live, if live { &NEVER } else { stop });
+        } else {
+            takeover::nap(if live || direct.connecting() { Duration::from_millis(120) } else { Duration::from_millis(450) }, if live { &NEVER } else { stop });
+        }
     };
     let _ = region;
     screen.finish();
