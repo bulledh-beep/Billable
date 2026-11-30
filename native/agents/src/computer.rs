@@ -257,7 +257,7 @@ pub fn perform(tool: &str, args: &Value) -> Result<Vec<Value>, String> {
 pub use mac::{access, front_app, key as press_key, request_control, request_screen, type_text};
 /// For taking over the browser (`takeover.rs`): Chrome's window, a picture
 /// of part of the screen, and input at display points.
-pub use mac::{bring_chrome, capture_region, chrome_url, show_chrome_tab, chrome_window, drag_to, hold_display_awake, main_display, narrow_chrome, press_at, release_at, restore_chrome, scroll_at, tap_at};
+pub use mac::{backing_scale, bring_chrome, capture_region, chrome_url, show_chrome_tab, chrome_window, drag_to, hold_display_awake, main_display, narrow_chrome, press_at, release_at, restore_chrome, scroll_at, tap_at};
 
 /// A part of the main display, in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -342,6 +342,10 @@ mod mac {
     extern "C" {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGDisplayCopyDisplayMode(display: u32) -> Ref;
+        fn CGDisplayModeGetPixelWidth(mode: Ref) -> usize;
+        fn CGDisplayModeGetWidth(mode: Ref) -> usize;
+        fn CGDisplayModeRelease(mode: Ref);
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGRequestScreenCaptureAccess() -> bool;
         fn CGEventCreate(source: Ref) -> Ref;
@@ -395,6 +399,21 @@ mod mac {
     fn display() -> (f64, f64) {
         let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
         (r.size.width, r.size.height)
+    }
+
+    /// Pixels per point on the main display (2 on Retina, 1 on most TVs).
+    pub fn backing_scale() -> f64 {
+        let mode = unsafe { CGDisplayCopyDisplayMode(CGMainDisplayID()) };
+        if mode.is_null() {
+            return 1.0;
+        }
+        let (px, pt) = unsafe { (CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetWidth(mode)) };
+        unsafe { CGDisplayModeRelease(mode) };
+        if pt == 0 {
+            1.0
+        } else {
+            (px as f64 / pt as f64).clamp(1.0, 3.0)
+        }
     }
 
     fn point(x: f64, y: f64) -> CGPoint {
@@ -936,6 +955,9 @@ mod mac {
     }
     pub fn main_display() -> super::Region {
         super::Region { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 }
+    }
+    pub fn backing_scale() -> f64 {
+        1.0
     }
     pub fn capture_region(_: super::Region, _: u32, _: u32) -> Result<Vec<u8>, String> {
         Err(NO.into())
