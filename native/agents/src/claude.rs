@@ -9,8 +9,12 @@
 //! back later resumes its session with `--resume <session id>`.
 //!
 //! Only the person's own, unmodified `claude` runs, signed in as they left
-//! it: Billable never reads its credentials, never sets a token or API key
-//! for it, and passes its environment through (PATH aside). The models come
+//! it: Billable never reads its credentials and passes its environment
+//! through (PATH aside). The one exception is a job FeedHQ sends with
+//! `billing: "api"` (anything for someone on the People list, or the owner's
+//! own jobs when he switches them to the API): that chat's process alone gets
+//! the Console API key FeedHQ handed with it (ANTHROPIC_API_KEY, other
+//! credentials cleared), so it can never run on the person's Claude plan. The models come
 //! from the `initialize` answer of a session the person started.
 //!
 //! The FeedHQ connector goes in with `--mcp-config` as an `http` server
@@ -137,7 +141,44 @@ pub struct Launch {
     pub coordinator: bool,
     /// Claude in Chrome: the agent may drive the person's Chrome.
     pub chrome: bool,
+    /// A Console API key this chat runs on instead of the person's sign-in
+    /// (FeedHQ's `billing: "api"`). Set only for that chat's own process.
+    pub api_key: Option<String>,
+    /// A teammate's job: kept inside its folder by Claude Code's sandbox.
+    pub fence: Option<Fence>,
 }
+
+/// Claude Code's own sandbox for a teammate's job (macOS Seatbelt, no
+/// Docker): shell commands may read and write only its folder (and temp),
+/// reach only `domains`, and can't retry outside the sandbox; the file tools
+/// can't read outside the folder either. It refuses to start when the
+/// sandbox can't.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fence {
+    pub cwd: std::path::PathBuf,
+    pub domains: Vec<String>,
+}
+
+/// The `--settings` JSON for a fenced chat.
+pub fn fence_settings(f: &Fence) -> String {
+    let cwd = f.cwd.to_string_lossy();
+    json!({
+        "sandbox": {
+            "enabled": true,
+            "failIfUnavailable": true,
+            "allowUnsandboxedCommands": false,
+            "autoAllowBashIfSandboxed": true,
+            "filesystem": { "denyRead": ["~/"], "allowRead": [cwd], "allowWrite": [cwd] },
+            "network": { "allowedDomains": f.domains },
+        },
+        "permissions": { "blockReadsOutsideWorkingDirectories": true, "blockWritesOutsideWorkingDirectories": true },
+    })
+    .to_string()
+}
+
+/// Credentials that would outrank or stand in for the API key: cleared
+/// from a chat that runs on one, so it can only ever use that key.
+pub const OTHER_CREDENTIALS: &[&str] = &["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_PROFILE"];
 
 /// The `--mcp-config` JSON: `feedhq` (the relay) and `billable`. `None`
 /// when there's neither.
@@ -182,8 +223,12 @@ pub fn launch_args(l: &Launch) -> Vec<String> {
         a.push("--mcp-config".into());
         a.push(cfg);
     }
-    if l.chrome {
+    if l.chrome && l.fence.is_none() {
         a.push("--chrome".into());
+    }
+    if let Some(f) = &l.fence {
+        a.push("--settings".into());
+        a.push(fence_settings(f));
     }
     a.push("--append-system-prompt".into());
     a.push(if l.notes.is_empty() { SYSTEM_NOTE.into() } else { format!("{SYSTEM_NOTE}\n\n{}", l.notes) });
@@ -502,6 +547,14 @@ impl Session {
         if launch.orchestrate_url.is_some() && std::env::var_os("MCP_TOOL_TIMEOUT").is_none() {
             cmd.env("MCP_TOOL_TIMEOUT", "1900000");
         }
+        // On a Console API key: only that key, set for this process alone.
+        // Without one, nothing is set and the person's own sign-in is used.
+        if let Some(key) = &launch.api_key {
+            for name in OTHER_CREDENTIALS {
+                cmd.env_remove(name);
+            }
+            cmd.env("ANTHROPIC_API_KEY", key);
+        }
         let mut child = cmd.args(launch_args(&launch)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?));
         let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
@@ -669,7 +722,7 @@ mod tests {
     #[test]
     fn launch_flags() {
         let a =
-            launch_args(&Launch { model: "opus".into(), effort: Some("high".into()), resume: Some("s-1".into()), mcp_url: Some("http://127.0.0.1:9/mcp/x".into()), orchestrate_url: None, notes: String::new(), read_only: false, coordinator: false, chrome: true });
+            launch_args(&Launch { model: "opus".into(), effort: Some("high".into()), resume: Some("s-1".into()), mcp_url: Some("http://127.0.0.1:9/mcp/x".into()), orchestrate_url: None, notes: String::new(), read_only: false, coordinator: false, chrome: true, api_key: None, fence: None });
         let joined = a.join(" ");
         for f in ["-p", "--input-format stream-json", "--output-format stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool stdio", "--model opus", "--effort high", "--resume s-1"] {
             assert!(joined.contains(f), "{f} missing from {joined}");
@@ -678,14 +731,14 @@ mod tests {
         let cfg: Value = serde_json::from_str(&a[i + 1]).unwrap();
         assert_eq!(cfg, json!({"mcpServers":{"feedhq":{"type":"http","url":"http://127.0.0.1:9/mcp/x"}}}));
         assert!(!a.iter().any(|x| x == "--allowedTools"));
-        let a = launch_args(&Launch { model: "haiku".into(), effort: None, resume: None, mcp_url: None, orchestrate_url: None, notes: String::new(), read_only: true, coordinator: false, chrome: false });
+        let a = launch_args(&Launch { model: "haiku".into(), effort: None, resume: None, mcp_url: None, orchestrate_url: None, notes: String::new(), read_only: true, coordinator: false, chrome: false, api_key: None, fence: None });
         assert!(!a.iter().any(|x| x == "--effort" || x == "--resume" || x == "--mcp-config"));
         // A lookup can't write or run commands
         assert!(a.windows(2).any(|w| w == ["--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Bash"]));
         // ...but it can search the web and read pages
         assert!(a.windows(2).any(|w| w == ["--allowedTools", "WebSearch,WebFetch"]));
         // An orchestrator: both servers, the guidance, its own tools allowed
-        let a = launch_args(&Launch { model: "opus".into(), effort: None, resume: None, mcp_url: Some("http://h/mcp/x".into()), orchestrate_url: Some("http://h/mcp/x/orchestrate/t_1".into()), notes: crate::orchestrator::notes(Some(crate::orchestrator::Seat::Coordinator), None), read_only: false, coordinator: true, chrome: false });
+        let a = launch_args(&Launch { model: "opus".into(), effort: None, resume: None, mcp_url: Some("http://h/mcp/x".into()), orchestrate_url: Some("http://h/mcp/x/orchestrate/t_1".into()), notes: crate::orchestrator::notes(Some(crate::orchestrator::Seat::Coordinator), None), read_only: false, coordinator: true, chrome: false, api_key: None, fence: None });
         let i = a.iter().position(|x| x == "--mcp-config").unwrap();
         let cfg: Value = serde_json::from_str(&a[i + 1]).unwrap();
         assert_eq!(cfg["mcpServers"]["billable"], json!({"type":"http","url":"http://h/mcp/x/orchestrate/t_1"}));
@@ -719,4 +772,23 @@ mod tests {
         assert_eq!(parse_auth_status("Not logged in"), None);
         assert_eq!(fallback_models()[0].id, "opus");
     }
+
+    #[test]
+    fn a_fenced_chat_gets_the_sandbox_and_no_chrome() {
+        let fence = Fence { cwd: "/Users/x/FeedHQ/Made/flyer".into(), domains: vec!["feedhq.app".into()] };
+        let a = launch_args(&Launch { model: "sonnet".into(), effort: None, resume: None, mcp_url: None, orchestrate_url: None, notes: String::new(), read_only: false, coordinator: false, chrome: true, api_key: Some("sk-ant-k".into()), fence: Some(fence.clone()) });
+        assert!(!a.iter().any(|x| x == "--chrome"));
+        let i = a.iter().position(|x| x == "--settings").unwrap();
+        let v: Value = serde_json::from_str(&a[i + 1]).unwrap();
+        assert_eq!(v["sandbox"]["enabled"], true);
+        assert_eq!(v["sandbox"]["failIfUnavailable"], true);
+        assert_eq!(v["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(v["sandbox"]["filesystem"]["denyRead"], json!(["~/"]));
+        assert_eq!(v["sandbox"]["filesystem"]["allowRead"], json!(["/Users/x/FeedHQ/Made/flyer"]));
+        assert_eq!(v["sandbox"]["network"]["allowedDomains"], json!(["feedhq.app"]));
+        assert_eq!(v["permissions"]["blockReadsOutsideWorkingDirectories"], true);
+        // The key never goes on the command line.
+        assert!(!a.iter().any(|x| x.contains("sk-ant")));
+    }
+
 }

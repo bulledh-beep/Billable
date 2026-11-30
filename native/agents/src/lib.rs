@@ -1,6 +1,7 @@
 //! Billable's agent engine.
 
 pub mod attachments;
+pub mod breaker;
 pub mod claude;
 pub mod codex;
 pub mod commands;
