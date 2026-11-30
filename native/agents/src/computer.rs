@@ -257,7 +257,7 @@ pub fn perform(tool: &str, args: &Value) -> Result<Vec<Value>, String> {
 pub use mac::{access, front_app, key as press_key, request_control, request_screen, type_text};
 /// For taking over the browser (`takeover.rs`): Chrome's window, a picture
 /// of part of the screen, and input at display points.
-pub use mac::{bring_chrome, capture_region, show_chrome_tab, chrome_window, drag_to, hold_display_awake, main_display, narrow_chrome, press_at, release_at, restore_chrome, scroll_at, tap_at};
+pub use mac::{bring_chrome, capture_region, chrome_url, show_chrome_tab, chrome_window, drag_to, hold_display_awake, main_display, narrow_chrome, press_at, release_at, restore_chrome, scroll_at, tap_at};
 
 /// A part of the main display, in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -816,6 +816,12 @@ mod mac {
         std::thread::sleep(Duration::from_millis(400));
     }
 
+    /// The address of the tab showing in Chrome's front window.
+    pub fn chrome_url() -> Option<String> {
+        let out = run_with_timeout(Command::new("/usr/bin/osascript").args(["-e", "tell application \"Google Chrome\" to return URL of active tab of front window"]), Duration::from_secs(5))?;
+        (out.status == Some(0)).then(|| out.stdout.trim().to_string())
+    }
+
     /// Chrome to the front, so what you see is what you tap.
     pub fn bring_chrome() {
         let _ = run_with_timeout(Command::new("/usr/bin/open").args(["-a", "Google Chrome"]), Duration::from_secs(10));
@@ -936,6 +942,9 @@ mod mac {
     }
     pub fn bring_chrome() {}
     pub fn show_chrome_tab(_: Option<&str>) {}
+    pub fn chrome_url() -> Option<String> {
+        None
+    }
     pub fn narrow_chrome(_: f64) -> Option<super::Region> {
         None
     }

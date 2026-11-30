@@ -95,6 +95,38 @@ pub struct MacScreen {
     region: Option<(Region, Instant)>,
     /// Chrome's window before it was narrowed for a phone.
     was: Option<Region>,
+    /// Whether it's safe to show and touch the screen, checked each second.
+    safe: Option<(Result<(), String>, Instant)>,
+}
+
+/// Only a web page in Chrome, in front, is ever shown or touched: never the
+/// desktop, another app, or a file on the Mac (Hayden, 2026-11-30).
+pub fn page_ok(chrome_window: bool, front: Option<&str>, url: Option<&str>) -> Result<(), String> {
+    if !chrome_window {
+        return Err("Chrome isn't open on the Mac.".into());
+    }
+    if !front.is_some_and(|f| f.starts_with("Google Chrome") || f == "Chromium") {
+        return Err("Chrome isn't in front on the Mac.".into());
+    }
+    let url = url.unwrap_or("").trim().to_ascii_lowercase();
+    let page = url.starts_with("http://") || url.starts_with("https://") || url == "about:blank" || url.starts_with("chrome://newtab");
+    if !page {
+        return Err("That page can't be shown here.".into());
+    }
+    Ok(())
+}
+
+impl MacScreen {
+    fn safe(&mut self) -> Result<(), String> {
+        if let Some((ok, at)) = &self.safe {
+            if at.elapsed() < Duration::from_secs(1) {
+                return ok.clone();
+            }
+        }
+        let ok = page_ok(computer::chrome_window().is_some(), computer::front_app().as_deref(), computer::chrome_url().as_deref());
+        self.safe = Some((ok.clone(), Instant::now()));
+        ok
+    }
 }
 
 /// Chrome's width while a phone has it: sites show their phone layout.
@@ -118,16 +150,26 @@ impl Screen for MacScreen {
                 return r;
             }
         }
-        let r = computer::chrome_window().unwrap_or_else(computer::main_display);
+        // No Chrome window: nothing at all (never the whole screen).
+        let r = computer::chrome_window().unwrap_or(Region { x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
         self.region = Some((r, Instant::now()));
         r
     }
 
     fn capture(&mut self, r: Region) -> Result<Vec<u8>, String> {
+        self.safe()?;
+        if r.w < 100.0 || r.h < 100.0 {
+            return Err("Chrome isn't open on the Mac.".into());
+        }
         computer::capture_region(r, LONG_SIDE, QUALITY)
     }
 
     fn play(&mut self, r: Region, input: &Value) -> Result<(), String> {
+        self.safe = None;
+        self.safe()?;
+        if r.w < 100.0 || r.h < 100.0 {
+            return Err("Chrome isn't open on the Mac.".into());
+        }
         play_on_mac(r, input)
     }
 
@@ -204,6 +246,19 @@ pub fn act(r: Region, input: &Value) -> Result<Act, String> {
         "key" => {
             let keys = input.get("key").and_then(Value::as_str).unwrap_or("");
             let (mods, key) = computer::parse_keys(keys)?;
+            // Editing keys only: nothing that leaves Chrome (cmd+tab, cmd+space, cmd+q).
+            let plain = ["return", "enter", "tab", "backspace", "delete", "escape", "esc", "space", "left", "right", "up", "down", "home", "end", "pageup", "pagedown"];
+            let editing = ["a", "c", "v", "x", "z"];
+            let ok = match mods.as_slice() {
+                [] => plain.contains(&key.as_str()),
+                ["shift"] => key == "tab",
+                ["cmd"] => editing.contains(&key.as_str()),
+                ["cmd", "shift"] | ["shift", "cmd"] => key == "z",
+                _ => false,
+            };
+            if !ok {
+                return Err(format!("{keys} can't be pressed from a takeover."));
+            }
             Act::Key { mods, key }
         }
         other => return Err(format!("Billable doesn't know the input {other}.")),
@@ -403,6 +458,19 @@ mod tests {
     const R: Region = Region { x: 100.0, y: 50.0, w: 1000.0, h: 800.0 };
 
     #[test]
+    fn only_a_web_page_in_chrome_in_front_is_shown() {
+        assert!(page_ok(true, Some("Google Chrome"), Some("https://www.google.com/recaptcha/api2/demo")).is_ok());
+        assert!(page_ok(true, Some("Google Chrome"), Some("chrome://newtab/")).is_ok());
+        assert!(page_ok(false, Some("Google Chrome"), Some("https://a.com")).is_err());
+        assert!(page_ok(true, Some("Finder"), Some("https://a.com")).is_err());
+        assert!(page_ok(true, None, Some("https://a.com")).is_err());
+        assert!(page_ok(true, Some("Google Chrome"), Some("file:///Users/me/Desktop/shopify-credentials.md")).is_err());
+        assert!(page_ok(true, Some("Google Chrome"), Some("chrome://settings/passwords")).is_err());
+        assert!(page_ok(true, Some("Google Chrome"), Some("view-source:file:///etc/hosts")).is_err());
+        assert!(page_ok(true, Some("Google Chrome"), None).is_err());
+    }
+
+    #[test]
     fn inputs_land_inside_chromes_window() {
         assert_eq!(act(R, &json!({"t": "tap", "x": 0.5, "y": 0.25})).unwrap(), Act::Tap { x: 600.0, y: 250.0, count: 1 });
         assert_eq!(act(R, &json!({"t": "tap", "x": 2.0, "y": -1.0, "count": 9})).unwrap(), Act::Tap { x: 1100.0, y: 50.0, count: 3 });
@@ -411,6 +479,10 @@ mod tests {
         assert_eq!(act(R, &json!({"t": "key", "key": "return"})).unwrap(), Act::Key { mods: vec![], key: "return".into() });
         assert_eq!(act(R, &json!({"t": "key", "key": "cmd+v"})).unwrap(), Act::Key { mods: vec!["cmd"], key: "v".into() });
         assert!(act(R, &json!({"t": "key", "key": "nope"})).is_err());
+        assert!(act(R, &json!({"t": "key", "key": "cmd+tab"})).is_err());
+        assert!(act(R, &json!({"t": "key", "key": "cmd+space"})).is_err());
+        assert!(act(R, &json!({"t": "key", "key": "cmd+q"})).is_err());
+        assert!(act(R, &json!({"t": "key", "key": "cmd+l"})).is_err());
         assert!(act(R, &json!({"t": "type", "text": ""})).is_err());
         assert!(act(R, &json!({"t": "explode"})).is_err());
     }
