@@ -97,6 +97,14 @@ pub struct MacScreen {
     was: Option<Region>,
     /// Whether it's safe to show and touch the screen, checked each second.
     safe: Option<(Result<(), String>, Instant)>,
+    /// When a blank front window last made us look for the chat's page.
+    followed: Option<Instant>,
+}
+
+/// A blank tab in front: the chat's page is likely in another window.
+pub fn blank_page(url: Option<&str>) -> bool {
+    let u = url.unwrap_or("").trim().to_ascii_lowercase();
+    u.is_empty() || u == "about:blank" || u.starts_with("chrome://newtab")
 }
 
 /// Only a web page in Chrome, in front, is ever shown or touched: never the
@@ -149,6 +157,13 @@ impl Screen for MacScreen {
             if at.elapsed() < Duration::from_secs(2) {
                 return r;
             }
+        }
+        // Claude in Chrome often works in its own window: when a blank tab
+        // is in front, bring the last real page forward (now and then).
+        if self.followed.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) && blank_page(computer::chrome_url().as_deref()) {
+            self.followed = Some(Instant::now());
+            computer::show_chrome_tab(None);
+            self.safe = None;
         }
         // No Chrome window: nothing at all (never the whole screen).
         let r = computer::chrome_window().unwrap_or(Region { x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
