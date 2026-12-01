@@ -275,6 +275,8 @@ pub struct Mapper {
     blocks: HashMap<u64, (String, bool)>,
     current_msg: String,
     pending: Arc<Mutex<HashMap<String, PendingTool>>>,
+    /// This Mac's own Chrome is the one in use (or there's no telling).
+    chrome_settled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn key(msg: &str, thinking: bool, n: usize) -> String {
@@ -296,8 +298,8 @@ impl Mapper {
         Mapper::default()
     }
 
-    fn shared(pending: Arc<Mutex<HashMap<String, PendingTool>>>) -> Mapper {
-        Mapper { pending, ..Mapper::default() }
+    fn shared(pending: Arc<Mutex<HashMap<String, PendingTool>>>, chrome_settled: Arc<std::sync::atomic::AtomicBool>) -> Mapper {
+        Mapper { pending, chrome_settled, ..Mapper::default() }
     }
 
     /// Events for one line, and lines to write back to the CLI.
@@ -405,6 +407,30 @@ impl Mapper {
             "control_response" if v.pointer("/response/request_id").and_then(Value::as_str) == Some(INIT_REQUEST) => {
                 if let Some((models, default)) = v.pointer("/response/response").and_then(models_from_initialize) {
                     out.push(DriverEvent::Models(models, default));
+                }
+            }
+            // Billable's own question: which Chrome browsers are connected.
+            // The one whose id this Mac's Chrome keeps is picked, so the
+            // chat drives this Mac and never another computer's Chrome.
+            "control_response" if v.pointer("/response/request_id").and_then(Value::as_str) == Some(crate::chrome_pick::LIST_REQUEST) => {
+                let (ids, current) = v.pointer("/response/response").map(crate::chrome_pick::browsers).unwrap_or_default();
+                if !ids.is_empty() {
+                    let local = crate::chrome_pick::local_ids(&ids);
+                    if current.as_ref().is_some_and(|c| local.contains(c)) {
+                        self.chrome_settled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else if !local.is_empty() {
+                        replies.extend(crate::chrome_pick::pick_lines(&ids, &local));
+                        self.chrome_settled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        // Asked once: this Mac's Chrome isn't signed in to Claude in Chrome.
+                        eprintln!("[agents] none of the {} Chrome browsers connected is this Mac's", ids.len());
+                        self.chrome_settled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            "control_response" if v.pointer("/response/request_id").and_then(Value::as_str).is_some_and(crate::chrome_pick::is_own_answer) => {
+                if v.pointer("/response/subtype").and_then(Value::as_str) == Some("error") {
+                    eprintln!("[agents] picking this Mac's Chrome: {}", v.pointer("/response/error").and_then(Value::as_str).unwrap_or("refused"));
                 }
             }
             "control_cancel_request" => {
@@ -524,6 +550,20 @@ pub fn user_message_with_images(text: &str, images: &[std::path::PathBuf]) -> St
 
 pub type Sink = Arc<dyn Fn(DriverEvent) + Send + Sync>;
 
+/// Ask every couple of seconds which Chrome browsers are connected (Claude
+/// in Chrome connects a little after the session starts), until this Mac's
+/// own is the one in use or a few minutes pass.
+fn pick_chrome(stdin: Arc<Mutex<ChildStdin>>, settled: Arc<std::sync::atomic::AtomicBool>) {
+    std::thread::spawn(move || {
+        for _ in 0..90 {
+            if settled.load(std::sync::atomic::Ordering::Relaxed) || write_line(&stdin, &crate::chrome_pick::list_line()).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
 pub struct Session {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
@@ -560,7 +600,8 @@ impl Session {
         let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
         let stderr = tail_stderr(child.stderr.take().ok_or_else(|| anyhow::anyhow!("no stderr"))?);
         let pending: Arc<Mutex<HashMap<String, PendingTool>>> = Arc::default();
-        let mut mapper = Mapper::shared(pending.clone());
+        let chrome_settled: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let mut mapper = Mapper::shared(pending.clone(), chrome_settled.clone());
         let (reply_to, line_sink, end_sink) = (stdin.clone(), sink.clone(), sink);
         read_lines(
             stdout,
@@ -582,6 +623,9 @@ impl Session {
         );
         let session = Session { child, stdin, pending, launch, next_request: 0 };
         write_line(&session.stdin, &json!({"type":"control_request","request_id":INIT_REQUEST,"request":{"subtype":"initialize"}}).to_string())?;
+        if session.launch.chrome && session.launch.fence.is_none() && cfg!(target_os = "macos") {
+            pick_chrome(session.stdin.clone(), chrome_settled);
+        }
         Ok(session)
     }
 

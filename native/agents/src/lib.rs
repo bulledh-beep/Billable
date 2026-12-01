@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod breaker;
+pub mod chrome_pick;
 pub mod claude;
 pub mod codex;
 pub mod commands;
