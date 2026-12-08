@@ -81,6 +81,20 @@ fn handle_links(cx: &mut App) {
             }
             continue;
         }
+        if path.trim_end_matches('/') == "finish" {
+            // billable://finish?to=/api/…/callback?… from the Mac's browser:
+            // TikTok, Instagram, Google and the rest are done with an account
+            // connection started in the window, so finish it there, where its
+            // state cookie and FeedHQ sign-in are (connect-handoff.ts).
+            show_main_window(cx);
+            with_main_window(cx, |w, cx| crate::shell::navigate_path("/content", w, cx));
+            let to = query.split('&').find_map(|kv| kv.strip_prefix("to=")).map(billable_agents::util::url_decode);
+            if let Some(to) = to.filter(|t| connect_callback(t)) {
+                let site = crate::shell::content_hq::site_url(cx);
+                PENDING_SIGNIN.with(|p| *p.borrow_mut() = Some(format!("{}{to}", site.trim_end_matches('/'))));
+            }
+            continue;
+        }
         if path.trim_end_matches('/') == "oauth" {
             // FeedHQ's sign-in for the agents, finished in the Mac's browser.
             // The engine only takes one it started (state and PKCE).
@@ -94,6 +108,20 @@ fn handle_links(cx: &mut App) {
             with_main_window(cx, move |w, cx| crate::shell::navigate_path(target, w, cx));
         }
     }
+}
+
+/// A connection callback on FeedHQ: `/api/<name>[/<name>]/callback?…`, names
+/// in lowercase letters and dashes, and a query with nothing that could
+/// leave the path (no spaces, quotes, `#` or `\`).
+fn connect_callback(to: &str) -> bool {
+    let (path, query) = to.split_once('?').unwrap_or((to, ""));
+    let Some(middle) = path.strip_prefix("/api/").and_then(|p| p.strip_suffix("/callback")) else { return false };
+    let names: Vec<&str> = middle.split('/').collect();
+    let name_ok = |n: &&str| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+    (1..=2).contains(&names.len())
+        && names.iter().all(name_ok)
+        && to.len() <= 4096
+        && query.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '#' | '\\' | '"' | '\'' | '<' | '>'))
 }
 
 /// A `billable://connect?token=` link from FeedHQ's own page in the
@@ -180,4 +208,24 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::connect_callback;
+
+    #[test]
+    fn only_connection_callbacks_finish_in_the_window() {
+        assert!(connect_callback("/api/social/tiktok/callback?code=abc&state=x.y"));
+        assert!(connect_callback("/api/youtube/callback?code=4%2F0A&state=x.y&scope=a%20b"));
+        assert!(connect_callback("/api/google-calendar/callback?code=a&state=b"));
+        assert!(!connect_callback("/api/social/tiktok/connect?x=1"));
+        assert!(!connect_callback("//evil.example/api/x/callback"));
+        assert!(!connect_callback("/api/../settings/callback"));
+        assert!(!connect_callback("/api/a/b/c/callback"));
+        assert!(!connect_callback("/api/x/callback?a=b c"));
+        assert!(!connect_callback("/api/x/callback?a=b#frag"));
+        assert!(!connect_callback("/settings"));
+        assert!(!connect_callback("https://evil.example/api/x/callback"));
+    }
 }
