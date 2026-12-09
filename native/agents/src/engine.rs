@@ -1406,6 +1406,12 @@ impl State {
             .to_string());
         };
         let prompt = if prompt.trim().is_empty() { title } else { prompt };
+        // A change to something made: on in the chat that made it, when it's still here.
+        if let (true, Some(thread), Some(next)) = (make, how.thread.as_deref(), how.continue_prompt.as_deref()) {
+            if let Some(id) = self.continue_make(thread, next, how)? {
+                return Ok(id);
+            }
+        }
         // A make job runs in its own fresh folder with nobody to ask.
         let mode = if make { Some(Mode::Auto) } else { how.mode.as_deref().and_then(Mode::parse) };
         let model = how.model.as_deref().filter(|m| agent.models.iter().any(|x| x.id == *m)).map(str::to_string).unwrap_or_else(|| agent.default_model.clone());
@@ -1437,6 +1443,36 @@ impl State {
         let begun = self.begin_turn(TurnSendParams { thread_id: id.clone(), text: prompt.to_string(), agent: None, model: None, effort: None, attachments: Vec::new() }).map_err(|e| e.message)?;
         self.launch(begun);
         Ok(id)
+    }
+
+    /// Send a change into the make chat that made the last version: its
+    /// session resumes with its folder and sources. `None` when that chat is
+    /// gone or isn't a make chat (a fresh one starts instead); an error while
+    /// it's still finishing its last turn, so the start is tried again.
+    fn continue_make(&mut self, thread: &str, prompt: &str, how: &crate::texting::JobHow) -> Result<Option<String>, String> {
+        let Ok(t) = self.thread(thread) else { return Ok(None) };
+        // Only a chat that works in a make folder, on the same agent and the same bill.
+        let in_made = t.cwd.as_deref().is_some_and(|cwd| cwd.contains("/FeedHQ/Made/"));
+        let same_bill = match (&how.api_key, self.api_jobs.get(&t.id)) {
+            (None, None) => true,
+            (Some(_), Some(job)) => job.team == how.team,
+            // After a restart the key isn't remembered: an owner's job on his switch may still go on.
+            (Some(_), None) => !how.team,
+            (None, Some(_)) => false,
+        };
+        if !in_made || t.agent != "claude" || !same_bill {
+            return Ok(None);
+        }
+        if self.turns.contains_key(&t.id) || t.status == ThreadStatus::Running || self.worker_queue.iter().any(|(_, w, _)| *w == t.id) {
+            return Err("The chat that made the last version is still finishing. Trying again shortly.".to_string());
+        }
+        self.unattended.insert(t.id.clone());
+        if let Some(key) = &how.api_key {
+            self.api_jobs.insert(t.id.clone(), ApiJob { key: key.clone(), team: how.team });
+        }
+        let begun = self.begin_turn(TurnSendParams { thread_id: t.id.clone(), text: prompt.to_string(), agent: None, model: None, effort: None, attachments: Vec::new() }).map_err(|e| e.message)?;
+        self.launch(begun);
+        Ok(Some(t.id))
     }
 
     fn turn_send(&mut self, p: TurnSendParams, to: &ReplyTo) -> Result<(), ProtoError> {

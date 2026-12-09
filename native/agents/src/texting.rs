@@ -66,6 +66,12 @@ pub struct JobHow {
     /// A teammate's job: fenced into its folder (Claude Code's sandbox, no
     /// reads outside it, no Chrome), always on the API key.
     pub team: bool,
+    /// A change to something a make chat already made: go on in that chat
+    /// (its folder, its sources, its session) with `continue_prompt`. When
+    /// the chat is gone, start fresh with the full prompt instead.
+    pub thread: Option<String>,
+    /// What to send into `thread`: only what's new.
+    pub continue_prompt: Option<String>,
 }
 
 /// How a start from FeedHQ is paid, or why it can't run. A start that
@@ -643,6 +649,8 @@ impl Run {
                     kind: job.get("kind").and_then(Value::as_str).map(str::to_string),
                     model: job.get("model").and_then(Value::as_str).map(str::to_string),
                     folder: job.get("folder").and_then(Value::as_str).map(str::to_string),
+                    thread: job.get("thread").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string),
+                    continue_prompt: job.get("continuePrompt").and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_string),
                 };
                 match self.engine.start_job(title, prompt, &how) {
                     Ok(chat) => {
@@ -1587,7 +1595,7 @@ mod tests {
                     1 => {
                         // The person texts after texting was switched on.
                         ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new(), files: vec![], chat: None });
-                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto","kind":"make","model":"sonnet","folder":"beach-carousel","billing":"subscription"}],"nextPollSeconds":5})
+                        json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto","kind":"make","model":"sonnet","folder":"beach-carousel","thread":"t_v1","continuePrompt":"Make it as v2.","billing":"subscription"}],"nextPollSeconds":5})
                     }
                     2 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[],"nextPollSeconds":5}),
                     _ => {
@@ -1624,7 +1632,7 @@ mod tests {
         assert_eq!(bodies[3]["inbound"], json!([]));
         assert_eq!(*engine.0.lock().unwrap(), vec![("Fix the build".to_string(), "Fix the failing build.".to_string())]);
         // An errand: Chrome on, in the mode FeedHQ asked for.
-        assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()), kind: Some("make".into()), model: Some("sonnet".into()), folder: Some("beach-carousel".into()), api_key: None, team: false }]);
+        assert_eq!(*engine.1.lock().unwrap(), vec![JobHow { browser: true, mode: Some("auto".into()), kind: Some("make".into()), model: Some("sonnet".into()), folder: Some("beach-carousel".into()), api_key: None, team: false, thread: Some("t_v1".into()), continue_prompt: Some("Make it as v2.".into()) }]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
