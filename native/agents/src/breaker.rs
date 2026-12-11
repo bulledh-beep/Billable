@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 /// (A morning brief to everyone on the People list is about five at once.)
 pub const LIMIT: usize = 8;
 pub const WINDOW: Duration = Duration::from_secs(10);
+/// The most in `WINDOW` even straight after someone texted in.
+pub const BUSY_LIMIT: usize = 24;
 /// It closes again by itself after this long, or as soon as someone texts.
 pub const COOL_OFF: Duration = Duration::from_secs(5 * 60);
 
@@ -41,8 +43,12 @@ impl SendBreaker {
             self.sends.clear();
         }
         self.sends.retain(|t| now.duration_since(*t) < WINDOW);
+        // Someone just texted: a burst of answers is fine (a brief to everyone, a long reply in
+        // bubbles), but a text in can't open the gate for good, or a loop that echoes back to the
+        // Mac would keep it open forever. Busy, it still trips at BUSY_LIMIT.
         let fresh_in = self.last_in.is_some_and(|t| now.duration_since(t) < WINDOW);
-        if self.sends.len() >= LIMIT && !fresh_in {
+        let limit = if fresh_in { BUSY_LIMIT } else { LIMIT };
+        if self.sends.len() >= limit {
             self.tripped_at = Some(now);
             return false;
         }
@@ -103,5 +109,20 @@ mod tests {
         for n in 0..(LIMIT + 3) {
             assert!(b.allow(t0 + Duration::from_millis(n as u64 * 100)));
         }
+    }
+
+    #[test]
+    fn a_text_in_raises_the_limit_but_never_lifts_it() {
+        let mut b = SendBreaker::default();
+        let t0 = Instant::now();
+        b.inbound(t0);
+        let mut sent = 0;
+        for n in 0..100 {
+            if b.allow(t0 + Duration::from_millis(n * 50)) {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, BUSY_LIMIT);
+        assert!(b.tripped());
     }
 }
