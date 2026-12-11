@@ -96,6 +96,6 @@ mod tests {
         assert_eq!(bins, Binaries::default());
         assert_eq!(agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["claude", "codex"]);
         assert!(agents.iter().all(|a| !a.installed && !a.signed_in && !a.models.is_empty()));
-        assert_eq!(agents[0].default_model, "opus");
+        assert_eq!(agents[0].default_model, "sonnet");
     }
 }

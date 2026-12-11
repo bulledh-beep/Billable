@@ -1414,7 +1414,7 @@ impl State {
         }
         // A make job runs in its own fresh folder with nobody to ask.
         let mode = if make { Some(Mode::Auto) } else { how.mode.as_deref().and_then(Mode::parse) };
-        let model = how.model.as_deref().filter(|m| agent.models.iter().any(|x| x.id == *m)).map(str::to_string).unwrap_or_else(|| agent.default_model.clone());
+        let model = texted_job_model(how.model.as_deref(), &agent);
         // A make job works in its own fresh folder, ~/FeedHQ/Made/<folder>.
         let cwd = if make {
             let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| "Billable can't find your home folder.".to_string())?;
@@ -3406,6 +3406,23 @@ impl State {
     }
 }
 
+/// The model a texted job runs on: the one FeedHQ asked for when this Mac has
+/// it and jobs may use it (never Fable: orchestrator::JOB_MODELS_REFUSED),
+/// else Sonnet, else the agent's default when that isn't refused either.
+fn texted_job_model(asked: Option<&str>, agent: &crate::protocol::Agent) -> String {
+    let has = |m: &str| agent.models.iter().any(|x| x.id == m);
+    if let Some(m) = asked.filter(|m| has(m) && !crate::orchestrator::refused_for_jobs(m)) {
+        return m.to_string();
+    }
+    if agent.id == "claude" && has("sonnet") {
+        return "sonnet".into();
+    }
+    if !crate::orchestrator::refused_for_jobs(&agent.default_model) {
+        return agent.default_model.clone();
+    }
+    agent.models.iter().map(|x| x.id.clone()).find(|m| !crate::orchestrator::refused_for_jobs(m)).unwrap_or_else(|| agent.default_model.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3417,6 +3434,17 @@ mod tests {
         assert!(looks_signed_out("Invalid API key · Please run /login"));
         assert!(looks_signed_out("Not logged in. Run codex login."));
         assert!(!looks_signed_out("The file wasn't found."));
+    }
+
+    #[test]
+    fn a_texted_job_never_runs_on_fable() {
+        let model = |id: &str| crate::protocol::Model { id: id.into(), name: id.into(), efforts: vec![], default_effort: None };
+        let claude = crate::protocol::Agent { id: "claude".into(), name: "Claude Code".into(), installed: true, signed_in: true, version: None, models: ["opus", "fable", "sonnet", "haiku"].map(model).to_vec(), default_model: "fable".into() };
+        assert_eq!(super::texted_job_model(Some("fable"), &claude), "sonnet");
+        assert_eq!(super::texted_job_model(Some("claude-fable-5-2"), &claude), "sonnet");
+        assert_eq!(super::texted_job_model(None, &claude), "sonnet");
+        assert_eq!(super::texted_job_model(Some("opus"), &claude), "opus");
+        assert_eq!(super::texted_job_model(Some("haiku"), &claude), "haiku");
     }
 }
 
