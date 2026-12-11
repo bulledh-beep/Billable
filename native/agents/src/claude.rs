@@ -54,7 +54,8 @@ Tools named mcp__feedhq__* act on the user's FeedHQ workspace (content, posts, t
 /// What ships if the CLI can't be asked (aliases Claude Code expands).
 pub fn fallback_models() -> Vec<Model> {
     let efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max"].iter().map(|s| s.to_string()).collect();
-    [("opus", "Opus 5.5"), ("fable", "Fable 5.2"), ("sonnet", "Sonnet 5.5"), ("haiku", "Haiku 5.5")]
+    // Sonnet first: it's what a chat starts on when the CLI can't be asked (Opus and Fable only by hand).
+    [("sonnet", "Sonnet 5.5"), ("opus", "Opus 5.5"), ("haiku", "Haiku 5.5"), ("fable", "Fable 5.2")]
         .iter()
         .map(|(id, name)| Model { id: id.to_string(), name: name.to_string(), efforts: efforts.clone(), default_effort: Some("medium".into()) })
         .collect()
@@ -159,6 +160,48 @@ pub struct Fence {
     pub domains: Vec<String>,
 }
 
+/// Commands that can send something to someone. Claude Code asks Billable
+/// about these (an `ask` rule beats any `allow` rule in the person's own
+/// settings), so Billable's guard always gets to decide.
+pub const SEND_ASK_RULES: &[&str] = &[
+    "Bash(osascript *)",
+    "Bash(osascript)",
+    "Bash(mail *)",
+    "Bash(mailx *)",
+    "Bash(sendmail *)",
+    "Bash(msmtp *)",
+    "Bash(shortcuts run *)",
+    "Bash(open mailto:*)",
+    "Bash(open sms:*)",
+    "Bash(open imessage:*)",
+    "Bash(curl * -d *)",
+    "Bash(curl *--data*)",
+    "Bash(curl * -F *)",
+    "Bash(curl *--form*)",
+    "Bash(curl *--json*)",
+    "Bash(curl * -X *)",
+    "Bash(curl *--request*)",
+    "Bash(curl * -T *)",
+    "Bash(curl *--upload-file*)",
+    "Bash(wget *--post*)",
+];
+
+/// The `--settings` JSON every chat gets: the send rules, plus the sandbox
+/// for a fenced one.
+pub fn chat_settings(fence: Option<&Fence>) -> String {
+    let mut v: Value = match fence {
+        Some(f) => serde_json::from_str(&fence_settings(f)).unwrap_or_else(|_| json!({})),
+        None => json!({}),
+    };
+    if let Some(obj) = v.as_object_mut() {
+        let perms = obj.entry("permissions").or_insert_with(|| json!({}));
+        if let Some(p) = perms.as_object_mut() {
+            p.insert("ask".into(), json!(SEND_ASK_RULES));
+        }
+    }
+    v.to_string()
+}
+
 /// The `--settings` JSON for a fenced chat.
 pub fn fence_settings(f: &Fence) -> String {
     let cwd = f.cwd.to_string_lossy();
@@ -226,10 +269,8 @@ pub fn launch_args(l: &Launch) -> Vec<String> {
     if l.chrome && l.fence.is_none() {
         a.push("--chrome".into());
     }
-    if let Some(f) = &l.fence {
-        a.push("--settings".into());
-        a.push(fence_settings(f));
-    }
+    a.push("--settings".into());
+    a.push(chat_settings(l.fence.as_ref()));
     a.push("--append-system-prompt".into());
     a.push(if l.notes.is_empty() { SYSTEM_NOTE.into() } else { format!("{SYSTEM_NOTE}\n\n{}", l.notes) });
     if l.orchestrate_url.is_some() {
@@ -814,7 +855,7 @@ mod tests {
         assert_eq!(parse_auth_status("{\"loggedIn\": true, \"authMethod\":\"oauth_token\"}"), Some(true));
         assert_eq!(parse_auth_status("{\"loggedIn\": false}"), Some(false));
         assert_eq!(parse_auth_status("Not logged in"), None);
-        assert_eq!(fallback_models()[0].id, "opus");
+        assert_eq!(fallback_models()[0].id, "sonnet");
     }
 
     #[test]
