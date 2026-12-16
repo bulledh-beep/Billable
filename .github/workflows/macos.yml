@@ -356,6 +356,8 @@ jobs:
         continue-on-error: true
         run: |
           cargo build --profile ci -p billable --features snapshots
+          # Keep Git Bash from turning the "/" route into a Windows path.
+          export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
           export BILLABLE_USER_DATA="$RUNNER_TEMP/snap-data"
           export BILLABLE_SNAPSHOTS="$RUNNER_TEMP/snapshots"
           export BILLABLE_SNAPSHOT_ROUTES="/,/clients,/projects,/time,/billing,/reports,/tax-overview,/settings"
