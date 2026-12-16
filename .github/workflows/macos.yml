@@ -288,7 +288,10 @@ jobs:
       # TZ for it, which only Unix honours; Windows takes the zone from the
       # system, so put the runner in the same one (Mountain, with DST).
       - name: Run in Edmonton's time zone
-        run: tzutil /s "Mountain Standard Time" && tzutil /g
+        shell: pwsh
+        run: |
+          Set-TimeZone -Id "Mountain Standard Time"
+          Get-TimeZone
 
       - name: Unit tests (Windows)
         run: cargo test -p billable-core -p billable
