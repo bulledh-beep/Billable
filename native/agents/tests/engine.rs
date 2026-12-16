@@ -31,10 +31,25 @@ fn python_available() -> bool {
     std::process::Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
+/// Where a fake CLI is: the script itself, or on Windows (which can't run
+/// a script by its `#!` line) a `.cmd` beside it that runs it with Python.
+fn fake_path(dir: &Path, name: &str) -> PathBuf {
+    if cfg!(windows) {
+        dir.join(format!("{name}.cmd"))
+    } else {
+        dir.join(name)
+    }
+}
+
 fn install_fake(dir: &Path, name: &str) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes").join(format!("{name}.py"));
     let dst = dir.join(name);
     std::fs::copy(&src, &dst).unwrap();
+    if cfg!(windows) {
+        let cmd = fake_path(dir, name);
+        std::fs::write(&cmd, format!("@python3 \"%~dp0{name}\" %*\r\n")).unwrap();
+        return cmd;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -72,8 +87,8 @@ fn fake_feedhq() -> String {
 
 fn start(dir: &Path, origin: &str, secrets: Arc<dyn SecretStore>) -> (Engine, Receiver<String>) {
     let mut cfg = EngineConfig::new(dir.join("agents.db"), dir.join("work"), origin, secrets);
-    cfg.claude_bin = Some(dir.join("claude"));
-    cfg.codex_bin = Some(dir.join("codex"));
+    cfg.claude_bin = Some(fake_path(&dir, "claude"));
+    cfg.codex_bin = Some(fake_path(&dir, "codex"));
     cfg.login_shell = false;
     cfg.device_name = Some("Test Mac".into());
     Engine::new(cfg).unwrap()
