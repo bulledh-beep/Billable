@@ -205,7 +205,7 @@ pub fn render(section: Section, profile_view: AnyElement, window: &mut Window, c
     if settings_active {
         settings_row = settings_row.child(div().absolute().inset_0().rounded(px(11.)).bg(t.accent.opacity(0.12)));
     }
-    settings_row = settings_row.child(nav_row(&t, g, &settings, settings_active, 0).child(kbd(&t, "⌘,")));
+    settings_row = settings_row.child(nav_row(&t, g, &settings, settings_active, 0).child(kbd(&t, if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," })));
 
     div()
         .w(px(228.))

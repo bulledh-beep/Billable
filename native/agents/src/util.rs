@@ -186,3 +186,9 @@ mod tests {
         assert_eq!(origin_of("ftp://x"), None);
     }
 }
+
+/// The person's home folder: `$HOME`, or `%USERPROFILE%` on Windows.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
+    var("HOME").or_else(|| if cfg!(windows) { var("USERPROFILE") } else { None })
+}

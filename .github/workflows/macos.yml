@@ -1,7 +1,9 @@
-name: macOS build
+name: macOS and Windows build
 
 # Builds the universal Billable.app (Apple Silicon + Intel), then runs it on
-# an Apple Silicon Mac and on a real Intel Mac.
+# an Apple Silicon Mac and on a real Intel Mac. Alongside, builds Billable
+# for Windows (x64), packs its installer, installs it on a Windows runner and
+# launches it. A release carries both: the DMG and the Windows installer.
 #
 # Everything that can run at once does: the two slices build on separate Macs
 # while the unit tests and the Intel screen check run alongside, then one job
@@ -261,13 +263,111 @@ jobs:
       - name: Launch the installed app on Intel
         run: scripts/smoke-test.sh "$RUNNER_TEMP/Applications/Billable.app"
 
+  windows:
+    name: Windows (build, test, installer)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: native
+          key: windows-${{ env.PROFILE }}
+
+      - name: Unit tests (Windows)
+        run: cargo test -p billable-core -p billable
+
+      - name: Agents engine tests (Windows)
+        # Much of the agents engine drives Mac-only tools; this run reports
+        # what works on Windows without holding up the build.
+        continue-on-error: true
+        run: cargo test -p billable-agents
+
+      - name: Build billable.exe (${{ env.PROFILE }} profile)
+        run: |
+          cargo build --profile "$PROFILE" -p billable --target x86_64-pc-windows-msvc
+          ls -la "target/x86_64-pc-windows-msvc/$PROFILE/billable.exe"
+
+      - name: Pack the installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $default = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $default)) { choco install innosetup -y --no-progress | Out-Null }
+            $iscc = $default
+          } else { $iscc = $iscc.Source }
+          & $iscc /Qp "/DAppVersion=$version" "/DSourceExe=..\target\x86_64-pc-windows-msvc\${env:PROFILE}\billable.exe" windows\billable.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem release
+
+      - name: Install it, like a person would, and launch it
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem release\Billable-*-windows-x64-setup.exe | Select-Object -First 1
+          Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\Billable\billable.exe"
+          if (-not (Test-Path $exe)) { throw "billable.exe wasn't installed" }
+          $link = (Get-ItemProperty 'HKCU:\Software\Classes\billable\shell\open\command').'(default)'
+          Write-Output "billable:// opens: $link"
+          if ($link -notlike "*billable.exe*") { throw "billable:// links aren't registered" }
+          $env:BILLABLE_USER_DATA = "$env:RUNNER_TEMP\smoke-data"
+          $p = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { throw "Billable quit by itself (exit code $($p.ExitCode))" }
+          if (-not (Test-Path "$env:BILLABLE_USER_DATA\profiles.json")) { Get-ChildItem -Recurse $env:BILLABLE_USER_DATA; throw "Billable didn't set up its data folder" }
+          Write-Output "Billable is running (pid $($p.Id)); its data folder:"
+          Get-ChildItem -Recurse $env:BILLABLE_USER_DATA | Select-Object -First 20 FullName
+          Stop-Process -Id $p.Id -Force
+          $uninstall = "$env:LOCALAPPDATA\Programs\Billable\unins000.exe"
+          Start-Process -FilePath $uninstall -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          Start-Sleep -Seconds 3
+          if (Test-Path $exe) { throw "the uninstaller left billable.exe behind" }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Billable-windows-installer
+          path: native/release/*-setup.exe
+          if-no-files-found: error
+
+      # Drawing the screens doesn't need the shipping build, so this uses
+      # the ci profile. A look at how Windows draws Billable (fonts, sizes).
+      - name: Draw every main screen on Windows
+        continue-on-error: true
+        run: |
+          cargo build --profile ci -p billable --features snapshots
+          export BILLABLE_USER_DATA="$RUNNER_TEMP/snap-data"
+          export BILLABLE_SNAPSHOTS="$RUNNER_TEMP/snapshots"
+          export BILLABLE_SNAPSHOT_ROUTES="/,/clients,/projects,/time,/billing,/reports,/tax-overview,/settings"
+          timeout 600 target/ci/billable.exe
+          ls -la "$BILLABLE_SNAPSHOTS"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: Windows-screenshots
+          path: ${{ runner.temp }}/snapshots
+          if-no-files-found: ignore
+
   release:
     name: Publish the release
     # A v* tag, or Run workflow on main (the tag is then made from the version).
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     # The Intel jobs still run and report, but a release doesn't wait for
-    # the slower Intel runners.
-    needs: [tests, universal]
+    # the slower Intel runners. It does wait for Windows, whose installer
+    # goes in the same release.
+    needs: [tests, universal, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -277,12 +377,17 @@ jobs:
         with:
           name: Billable-universal-dmg
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: Billable-windows-installer
+          path: dist
       - name: Work out the tag from the version
         id: version
         run: |
           V=$(sed -n 's/^version *= *"\(.*\)"/\1/p' native/Cargo.toml | head -1)
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "v$V" = "$GITHUB_REF_NAME"; fi
           ls dist/Billable-$V-universal.dmg
+          ls dist/Billable-$V-windows-x64-setup.exe
           test -f "native/release-notes/v$V.md"
           echo "tag=v$V" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v3
@@ -291,5 +396,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: Billable ${{ steps.version.outputs.tag }}
           body_path: native/release-notes/${{ steps.version.outputs.tag }}.md
-          files: dist/*.dmg
+          files: |
+            dist/*.dmg
+            dist/*-setup.exe
           fail_on_unmatched_files: true

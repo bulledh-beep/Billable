@@ -46,6 +46,32 @@ pub struct DateInput {
 
 impl EventEmitter<DateChanged> for DateInput {}
 
+#[cfg(target_os = "macos")]
+fn locale_date_pattern() -> Option<String> {
+    use objc2_foundation::{NSDateFormatter, NSLocale, NSString};
+    NSDateFormatter::dateFormatFromTemplate_options_locale(&NSString::from_str("yMMdd"), 0, Some(&NSLocale::currentLocale())).map(|p| p.to_string())
+}
+
+/// Windows: the short date format from Region settings ("M/d/yyyy",
+/// "yyyy-MM-dd", "dd.MM.yyyy" and so on).
+#[cfg(windows)]
+fn locale_date_pattern() -> Option<String> {
+    use std::os::windows::process::CommandExt as _;
+    let out = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Control Panel\International", "/v", "sShortDate"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let line = text.lines().find(|l| l.contains("sShortDate"))?;
+    line.split("REG_SZ").nth(1).map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn locale_date_pattern() -> Option<String> {
+    None
+}
+
 /// The order of month/day/year and the separator in a date field, from the
 /// Mac's locale, as Chromium shows them (en-CA: "yyyy-mm-dd", en-US:
 /// "mm/dd/yyyy"). Indices into `parts` ([month, day, year]).
@@ -53,10 +79,7 @@ fn date_layout() -> ([usize; 3], &'static str) {
     use std::sync::OnceLock;
     static LAYOUT: OnceLock<([usize; 3], String)> = OnceLock::new();
     let (order, sep) = LAYOUT.get_or_init(|| {
-        use objc2_foundation::{NSDateFormatter, NSLocale, NSString};
-        let pattern = NSDateFormatter::dateFormatFromTemplate_options_locale(&NSString::from_str("yMMdd"), 0, Some(&NSLocale::currentLocale()))
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "MM/dd/y".into());
+        let pattern = locale_date_pattern().unwrap_or_else(|| "MM/dd/y".into());
         let mut order = Vec::new();
         let mut sep = String::new();
         for ch in pattern.chars() {

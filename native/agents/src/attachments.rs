@@ -102,7 +102,7 @@ pub fn safe_name(name: &str) -> String {
 
 fn expand(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+        Some(rest) => crate::util::home_dir().unwrap_or_default().join(rest),
         None => PathBuf::from(path),
     }
 }

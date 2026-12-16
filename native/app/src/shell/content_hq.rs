@@ -10,21 +10,28 @@
 //! passed on (services/agents.rs).
 
 use std::cell::RefCell;
+#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
 use std::rc::Rc;
 
+#[cfg(target_os = "macos")]
 use block2::RcBlock;
+#[cfg(target_os = "macos")]
 use objc2::{rc::Retained, runtime::AnyObject, Message};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{
     NSArray, NSCopying, NSDictionary, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieMaximumAge, NSHTTPCookieName, NSHTTPCookiePath,
     NSHTTPCookieSecure, NSHTTPCookieValue, NSString,
 };
+#[cfg(target_os = "macos")]
 use objc2_web_kit::WKHTTPCookieStore;
 
 use gpui::{
     div, img, prelude::*, px, App, Context, IntoElement, MouseButton, ParentElement, Render, Styled, Window,
 };
-use wry::{dpi::{LogicalPosition, LogicalSize}, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewExtMacOS};
+use wry::{dpi::{LogicalPosition, LogicalSize}, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
+#[cfg(target_os = "macos")]
+use wry::{WebViewBuilderExtDarwin, WebViewExtMacOS};
 
 use super::{app::{glide, navigate}, route::Route, timer_control::TimerControl};
 use crate::{
@@ -44,10 +51,15 @@ const OLD_HOST: &str = "content-hq-live.vercel.app";
 /// FeedHQ's addresses. They're one site: the window may move between them.
 const FEEDHQ_HOSTS: [&str; 3] = ["feedhq.app", "www.feedhq.app", OLD_HOST];
 /// FeedHQ's own cookie store (Electron's `persist:contenthq` partition).
+#[cfg(target_os = "macos")]
 const DATA_STORE: [u8; 16] = *b"billable-chq-v1\0";
 /// Google says "this browser may not be secure" to embedded views; a plain
 /// Safari identity avoids that for everything else FeedHQ loads.
+#[cfg(target_os = "macos")]
 const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+/// Windows: the view is Edge (WebView2), so a plain Edge identity.
+#[cfg(not(target_os = "macos"))]
+const SAFARI_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 
 /// The address from Settings, or the live workspace (contentHqUrl).
 pub fn home_url(cx: &App) -> String {
@@ -159,7 +171,7 @@ fn google_sign_in(url: &str) -> bool {
 
 fn open_outside(url: &str) {
     if url.starts_with("http://") || url.starts_with("https://") {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        crate::platform::open_url(url);
     }
 }
 
@@ -196,7 +208,14 @@ pub fn view_exists() -> bool {
     VIEW.with(|v| v.borrow().is_some()) && STARTED.with(|s| s.get())
 }
 
+/// Windows: nothing to move natively (glide.rs).
+#[cfg(not(target_os = "macos"))]
+pub fn web_object() -> Option<glide::native::Object> {
+    None
+}
+
 /// The WKWebView itself, for the move between the apps (glide.rs).
+#[cfg(target_os = "macos")]
 pub fn web_object() -> Option<glide::native::Object> {
     VIEW.with(|v| {
         let view = v.borrow();
@@ -271,10 +290,19 @@ impl ContentHq {
             shell_cookie_script(&origins, &cookies),
             crate::services::datasync::linked_script(&origins, crate::services::datasync::linked(), true)
         );
-        let builder = WebViewBuilder::new()
+        #[cfg(target_os = "macos")]
+        let builder = WebViewBuilder::new().with_data_store_identifier(DATA_STORE);
+        // Windows: FeedHQ's own WebView2 profile folder in Billable's data.
+        #[cfg(not(target_os = "macos"))]
+        let builder = {
+            let dir = billable_core::profiles::user_data_dir().join("FeedHQ WebView");
+            // Lives as long as the view, which lives as long as the app.
+            let context: &'static mut wry::WebContext = Box::leak(Box::new(wry::WebContext::new(Some(dir))));
+            WebViewBuilder::new_with_web_context(context)
+        };
+        let builder = builder
             .with_bounds(bounds)
             .with_user_agent(SAFARI_UA)
-            .with_data_store_identifier(DATA_STORE)
             .with_initialization_script(cookie)
             .with_on_page_load_handler(|event, _| match event {
                 PageLoadEvent::Started => crate::services::agents::page_loading(),
@@ -310,12 +338,17 @@ impl ContentHq {
             });
         match builder.build_as_child(&*window) {
             Ok(view) => {
+                #[cfg(target_os = "macos")]
                 let store = unsafe { view.webview().configuration().websiteDataStore().httpCookieStore() };
                 VIEW.with(|v| *v.borrow_mut() = Some(std::mem::ManuallyDrop::new(Rc::new(view))));
                 self.failed = None;
                 // The first page waits for the cookies; if the store never
                 // answers, it opens anyway.
+                #[cfg(target_os = "macos")]
                 prepare_cookies(&store, home.clone());
+                // Windows: the start script marks the window as Billable's.
+                #[cfg(not(target_os = "macos"))]
+                open_first_page(&home);
                 cx.spawn(async move |_, cx| {
                     cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
                     cx.update(|_| open_first_page(&home));
@@ -336,6 +369,7 @@ fn open_first_page(home: &str) {
 }
 
 /// A copy of `cookie` for another host, or a new cookie from scratch.
+#[cfg(target_os = "macos")]
 fn cookie_for(host: &str, from: Option<&NSHTTPCookie>, name: &str, value: &str) -> Option<Retained<NSHTTPCookie>> {
     let string = |s: &str| -> Retained<AnyObject> { Retained::into_super(Retained::into_super(NSString::from_str(s))) };
     let (keys, mut values): (Vec<Retained<NSString>>, Vec<Retained<AnyObject>>) = match from.and_then(|c| c.properties()) {
@@ -377,6 +411,7 @@ fn cookie_for(host: &str, from: Option<&NSHTTPCookie>, name: &str, value: &str) 
 /// address, so even the first request carries it, and carry a sign-in made
 /// on FeedHQ's old address over to feedhq.app, so moving the window
 /// there signs nobody out. Then open FeedHQ.
+#[cfg(target_os = "macos")]
 fn prepare_cookies(store: &WKHTTPCookieStore, home: String) {
     let Some(host) = host_of(&home).map(|h| hostname(h).to_ascii_lowercase()) else {
         open_first_page(&home);

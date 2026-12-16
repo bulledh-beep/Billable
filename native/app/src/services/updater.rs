@@ -171,6 +171,13 @@ fn dmg_arch(name: &str) -> Option<DmgArch> {
 
 /// Whether this Mac has an Apple Silicon chip. True for the Intel slice too
 /// when it runs under Rosetta, so an update installs the native build.
+#[cfg(not(target_os = "macos"))]
+pub fn on_apple_silicon() -> bool {
+    false
+}
+
+/// Whether this Mac has an Apple Silicon chip (see above).
+#[cfg(target_os = "macos")]
 pub fn on_apple_silicon() -> bool {
     if cfg!(target_arch = "aarch64") {
         return true;
@@ -204,6 +211,24 @@ fn pick_dmg_asset_for(release: &GitHubRelease, apple_silicon: bool) -> Option<&G
         .find_map(|want| release.assets.iter().find(|a| dmg_arch(&a.name) == Some(want)))
 }
 
+/// The Windows installer in a release: `Billable-<version>-windows-x64-setup.exe`.
+fn pick_windows_asset(release: &GitHubRelease) -> Option<&GitHubAsset> {
+    release.assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.ends_with("-setup.exe") && lower.contains("windows")
+    })
+}
+
+/// What this build updates from: the Windows installer on Windows, else the
+/// Mac's disk image.
+fn pick_update_asset(release: &GitHubRelease) -> Option<&GitHubAsset> {
+    if cfg!(windows) {
+        pick_windows_asset(release)
+    } else {
+        pick_dmg_asset(release)
+    }
+}
+
 /// The status a release gives this build.
 pub fn status_for(release: Option<&GitHubRelease>, current: &str, checked_at: String) -> UpdateStatus {
     let mut status = UpdateStatus {
@@ -225,7 +250,7 @@ pub fn status_for(release: Option<&GitHubRelease>, current: &str, checked_at: St
         status.release_url = Some(release.html_url.clone());
         status.release_notes = release.body.clone();
         status.published_at = release.published_at.clone();
-        if let Some(asset) = pick_dmg_asset(release) {
+        if let Some(asset) = pick_update_asset(release) {
             status.download_url = Some(asset.browser_download_url.clone());
             status.download_size_bytes = Some(asset.size);
         }
@@ -376,11 +401,23 @@ pub fn bundle_containing(exe: &Path) -> Option<PathBuf> {
 
 /// The running app bundle, or `None` in a dev build (Electron's
 /// `app.isPackaged`), which shouldn't try to replace itself.
+#[cfg(target_os = "macos")]
 pub fn app_bundle_path() -> Option<PathBuf> {
     if cfg!(debug_assertions) {
         return None;
     }
     bundle_containing(&std::env::current_exe().ok()?)
+}
+
+/// Windows: the folder the installer put billable.exe in (it holds the
+/// uninstaller too), or `None` for a copy that wasn't installed.
+#[cfg(not(target_os = "macos"))]
+pub fn app_bundle_path() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        return None;
+    }
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    dir.join("unins000.exe").exists().then_some(dir)
 }
 
 /// Whether "Install and relaunch" works (`updater.canInstall()`).
@@ -396,6 +433,12 @@ pub const APP_MANAGEMENT: &str =
 pub const APP_MANAGEMENT_PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
 
 /// Whether macOS lets this app change its own bundle (App Management).
+#[cfg(not(target_os = "macos"))]
+fn replaceable(_bundle: &Path) -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
 fn replaceable(bundle: &Path) -> bool {
     let probe = bundle.join("Contents").join(".billable-update-check");
     let ok = std::fs::write(&probe, b"").is_ok();
@@ -517,8 +560,31 @@ echo "[$(date)] install complete, relaunched" >> "$LOG"
 rm -f "$0"
 "#;
 
+/// Windows: run the new installer quietly. It closes this Billable (Restart
+/// Manager), installs over it in place, keeps the data folder (which lives
+/// in %APPDATA%, apart from the program), and opens the new Billable.
+#[cfg(windows)]
+pub fn spawn_helper(_dir: &Path, installer: &Path, _app: &Path, _pid: u32) -> Result<PathBuf> {
+    use std::os::windows::process::CommandExt as _;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let log = std::env::temp_dir().join("billable-update.log");
+    let mut log_arg = std::ffi::OsString::from("/LOG=");
+    log_arg.push(&log);
+    std::process::Command::new(installer)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1"])
+        .arg(log_arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()?;
+    Ok(installer.to_path_buf())
+}
+
 /// Write the helper into `dir` and start it in its own session so it
 /// outlives Billable.
+#[cfg(unix)]
 pub fn spawn_helper(dir: &Path, dmg: &Path, app: &Path, pid: u32) -> Result<PathBuf> {
     use std::os::unix::{fs::PermissionsExt, process::CommandExt};
     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -544,7 +610,17 @@ pub fn spawn_helper(dir: &Path, dmg: &Path, app: &Path, pid: u32) -> Result<Path
     Ok(helper)
 }
 
+/// Windows: a test write (the installer goes to the user's own folder).
+#[cfg(not(unix))]
+fn writable(dir: &Path) -> bool {
+    let probe = dir.join(".billable-update-check");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
 /// `fs.accessSync(dir, W_OK)`
+#[cfg(unix)]
 fn writable(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
@@ -642,7 +718,7 @@ fn with_progress<T: Send + 'static>(
 pub fn download(url: String, on_progress: impl Fn(UpdateProgress, &mut App) + 'static, cx: &App) -> Task<Result<PathBuf>> {
     let job = with_progress(
         move |progress| {
-            let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| anyhow!("No home folder"))?;
+            let home = billable_agents::util::home_dir().ok_or_else(|| anyhow!("No home folder"))?;
             let dest = home.join("Downloads").join(file_name_for(&url));
             download_to(&url, &dest, progress)?;
             Ok(dest)
@@ -662,7 +738,11 @@ pub fn download(url: String, on_progress: impl Fn(UpdateProgress, &mut App) + 's
 /// bundle and relaunch.
 pub fn install(url: String, on_progress: impl Fn(UpdateProgress, &mut App) + 'static, cx: &App) -> Task<Result<()>> {
     let Some(bundle) = app_bundle_path() else {
-        return Task::ready(Err(anyhow!("Could not locate the Billable.app bundle. Use Download instead.")));
+        return Task::ready(Err(anyhow!(if cfg!(windows) {
+            "Could not find where Billable is installed. Use Download instead."
+        } else {
+            "Could not locate the Billable.app bundle. Use Download instead."
+        })));
     };
     if !bundle.exists() {
         return Task::ready(Err(anyhow!("App bundle not found at {}", bundle.display())));
@@ -833,12 +913,30 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn knows_which_mac_it_is_on() {
         // Run natively (not under Rosetta), the answer is the build's own chip.
         assert_eq!(on_apple_silicon(), cfg!(target_arch = "aarch64"));
     }
 
     #[test]
+    fn picks_the_windows_installer() {
+        let r = release("v2.12.0", &["Billable-2.12.0-universal.dmg", "Billable-2.12.0-windows-x64-setup.exe", "Billable-2.12.0-windows-x64.zip"]);
+        assert_eq!(pick_windows_asset(&r).map(|a| a.name.as_str()), Some("Billable-2.12.0-windows-x64-setup.exe"));
+        assert!(pick_windows_asset(&release("v2.11.0", &["Billable-2.11.0-universal.dmg"])).is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn status_from_a_windows_release() {
+        let r = release("v2.12.0", &["Billable-2.12.0-universal.dmg", "Billable-2.12.0-windows-x64-setup.exe"]);
+        let s = status_for(Some(&r), "2.11.0", "t".into());
+        assert!(s.update_available);
+        assert_eq!(s.download_url.as_deref(), Some("https://example.com/Billable-2.12.0-windows-x64-setup.exe"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn status_from_a_release() {
         let r = release("v2.1.0", &["Billable-2.1.0-universal.dmg"]);
         let s = status_for(Some(&r), "2.0.0", "2026-11-08T00:00:00.000Z".into());

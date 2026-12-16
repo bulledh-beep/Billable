@@ -38,28 +38,37 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("cmd-alt-h", HideOthers, None),
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-n", NewClient, None),
-        KeyBinding::new("cmd-shift-n", NewProject, None),
-        KeyBinding::new("cmd-t", NewTimeEntry, None),
-        KeyBinding::new("cmd-shift-i", NewInvoice, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-shift-p", TogglePauseTimer, None),
-        KeyBinding::new("cmd-shift-s", StopTimer, None),
-        KeyBinding::new("cmd-1", GoDashboard, None),
-        KeyBinding::new("cmd-2", GoClients, None),
-        KeyBinding::new("cmd-3", GoProjects, None),
-        KeyBinding::new("cmd-4", GoTime, None),
-        KeyBinding::new("cmd-5", GoBilling, None),
-        KeyBinding::new("cmd-6", GoReports, None),
-        KeyBinding::new("cmd-7", GoContent, None),
-        KeyBinding::new("cmd-ctrl-f", ToggleFullScreen, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-    ]);
+    // ⌘ on the Mac is Ctrl on Windows ("secondary"); Windows has no Hide,
+    // and full screen is F11 there.
+    let mut keys = vec![
+        KeyBinding::new("secondary-,", OpenSettings, None),
+        KeyBinding::new("secondary-q", Quit, None),
+        KeyBinding::new("secondary-n", NewClient, None),
+        KeyBinding::new("secondary-shift-n", NewProject, None),
+        KeyBinding::new("secondary-t", NewTimeEntry, None),
+        KeyBinding::new("secondary-shift-i", NewInvoice, None),
+        KeyBinding::new("secondary-w", CloseWindow, None),
+        KeyBinding::new("secondary-shift-p", TogglePauseTimer, None),
+        KeyBinding::new("secondary-shift-s", StopTimer, None),
+        KeyBinding::new("secondary-1", GoDashboard, None),
+        KeyBinding::new("secondary-2", GoClients, None),
+        KeyBinding::new("secondary-3", GoProjects, None),
+        KeyBinding::new("secondary-4", GoTime, None),
+        KeyBinding::new("secondary-5", GoBilling, None),
+        KeyBinding::new("secondary-6", GoReports, None),
+        KeyBinding::new("secondary-7", GoContent, None),
+        KeyBinding::new("secondary-m", Minimize, None),
+    ];
+    if cfg!(target_os = "macos") {
+        keys.extend([
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-alt-h", HideOthers, None),
+            KeyBinding::new("cmd-ctrl-f", ToggleFullScreen, None),
+        ]);
+    } else {
+        keys.push(KeyBinding::new("f11", ToggleFullScreen, None));
+    }
+    cx.bind_keys(keys);
 
     let go = |path: &'static str| move |cx: &mut App| with_main_window(cx, move |w, cx| navigate_path(path, w, cx));
     cx.on_action(|_: &About, cx| super::about_panel(cx));

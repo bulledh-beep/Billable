@@ -15,7 +15,7 @@ use std::{
 };
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+    crate::util::home_dir()
 }
 
 /// Install folders worth trying, in order (after PATH).
@@ -32,8 +32,28 @@ pub fn candidate_dirs() -> Vec<PathBuf> {
             dirs.extend(versions.into_iter().map(|v| v.join("bin")));
         }
     }
+    #[cfg(not(windows))]
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
         dirs.push(PathBuf::from(d));
+    }
+    // Windows: npm's global folder, and Node, Git and the WinGet links.
+    #[cfg(windows)]
+    {
+        if let Some(a) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(a).join("npm"));
+        }
+        if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+            let l = PathBuf::from(l);
+            dirs.push(l.join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(l.join("Programs").join("nodejs"));
+        }
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(p) = std::env::var_os(var) {
+                let p = PathBuf::from(p);
+                dirs.push(p.join("nodejs"));
+                dirs.push(p.join("Git").join("cmd"));
+            }
+        }
     }
     dirs
 }
@@ -49,6 +69,10 @@ static SHELL_PATH: Mutex<Option<Option<String>>> = Mutex::new(None);
 
 /// The PATH of the user's login shell (`$SHELL -lic`), asked once.
 fn login_shell_path() -> Option<String> {
+    // Windows programs get the user's PATH from the registry already.
+    if cfg!(windows) {
+        return None;
+    }
     let mut cached = SHELL_PATH.lock().ok()?;
     if let Some(v) = cached.as_ref() {
         return v.clone();
@@ -65,9 +89,25 @@ fn login_shell_path() -> Option<String> {
     found
 }
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
+}
+
+/// The file names a program can have here: `claude`, and on Windows also
+/// `claude.exe` and npm's `claude.cmd`.
+fn program_names(name: &str) -> Vec<String> {
+    if cfg!(windows) && Path::new(name).extension().is_none() {
+        ["exe", "cmd", "bat"].iter().map(|e| format!("{name}.{e}")).collect()
+    } else {
+        vec![name.to_string()]
+    }
 }
 
 /// Where a program is: PATH, the install folders, then the login shell's
@@ -75,7 +115,8 @@ fn is_executable(p: &Path) -> bool {
 pub fn find_binary(name: &str, login_shell: bool) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     dirs.extend(candidate_dirs());
-    if let Some(found) = dirs.iter().map(|d| d.join(name)).find(|p| is_executable(p)) {
+    let names = program_names(name);
+    if let Some(found) = dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| is_executable(p)) {
         return Some(found);
     }
     if login_shell {

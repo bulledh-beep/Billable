@@ -307,7 +307,6 @@ fn read_connection(profile_id: &str, dir: &Path) -> Option<Conn> {
 
 fn write_connection(c: &Conn) -> anyhow::Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     crate::platform::secrets::set(&c.dir, &keychain_account(&c.dir), &c.token)?;
     let stored = serde_json::json!({
         "version": 1,
@@ -315,7 +314,7 @@ fn write_connection(c: &Conn) -> anyhow::Result<()> {
         "profileId": c.profile_id,
         "connectedAt": c.connected_at,
     });
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(c.dir.join(CONFIG_FILE))?;
+    let mut f = crate::platform::private_file().open(c.dir.join(CONFIG_FILE))?;
     f.write_all(serde_json::to_string_pretty(&stored)?.as_bytes())?;
     Ok(())
 }
@@ -473,7 +472,15 @@ fn post(origin: &str, token: &str, path: &str, body: &str) -> anyhow::Result<Rep
     read_reply(res)
 }
 
+/// Windows: the PC's name.
+#[cfg(windows)]
+pub(crate) fn computer_name() -> String {
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    cut(if name.trim().is_empty() { "PC" } else { name.trim() }, 60)
+}
+
 /// `scutil --get ComputerName`, else the host name without `.local`.
+#[cfg(not(windows))]
 pub(crate) fn computer_name() -> String {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -494,8 +501,15 @@ pub(crate) fn computer_name() -> String {
     cut(&name, 60)
 }
 
+/// Windows: phone sync just tries, and a failed check-in is retried.
+#[cfg(not(target_os = "macos"))]
+fn is_online() -> bool {
+    true
+}
+
 /// Whether macOS thinks the Mac has a network (Chromium's `net.isOnline()`
 /// asks SCNetworkReachability the same way).
+#[cfg(target_os = "macos")]
 fn is_online() -> bool {
     #[repr(C)]
     struct SockaddrIn {
@@ -842,7 +856,7 @@ fn announce_applied(results: &[AppliedSummary], cx: &mut App) {
 /// A random UUID v4 (`crypto.randomUUID()`).
 fn random_uuid() -> String {
     let mut b = [0u8; 16];
-    if security_framework::random::SecRandom::default().copy_bytes(&mut b).is_err() {
+    if getrandom::fill(&mut b).is_err() {
         let t = now_ms().to_le_bytes();
         b[..8].copy_from_slice(&t);
     }
@@ -1003,6 +1017,48 @@ pub fn activity(limit: i64, cx: &App) -> Vec<Activity> {
 
 // ---------- Open at login ----------
 
+/// Windows: the per-user Run key (what Electron's `setLoginItemSettings` uses).
+#[cfg(windows)]
+mod login {
+    use std::os::windows::process::CommandExt as _;
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const NAME: &str = "Billable";
+    const NO_WINDOW: u32 = 0x0800_0000;
+
+    fn reg(args: &[&str]) -> bool {
+        std::process::Command::new("reg").args(args).creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success())
+    }
+
+    /// Only an installed copy (not a dev build in `target`) can start at login.
+    fn exe() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        let s = exe.to_string_lossy().to_string();
+        (!s.contains(r"\target\")).then_some(s)
+    }
+
+    pub fn get() -> super::LoginItem {
+        if exe().is_none() {
+            return super::LoginItem::default();
+        }
+        super::LoginItem { available: true, enabled: reg(&["query", KEY, "/v", NAME]), needs_approval: false }
+    }
+
+    pub fn set(enabled: bool) -> super::LoginItem {
+        if let Some(exe) = exe() {
+            let ok = if enabled {
+                reg(&["add", KEY, "/v", NAME, "/t", "REG_SZ", "/d", &format!("\"{exe}\""), "/f"])
+            } else {
+                reg(&["delete", KEY, "/v", NAME, "/f"])
+            };
+            if !ok {
+                eprintln!("[phone] couldn't change the login item");
+            }
+        }
+        get()
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod login {
     use objc2::{
         msg_send,
@@ -1066,6 +1122,10 @@ pub fn set_open_at_login(enabled: bool) -> LoginItem {
 /// Back from sleep or the lock screen: NSWorkspace's wake notification and
 /// the distributed `com.apple.screenIsUnlocked` (what Electron's
 /// powerMonitor `resume` / `unlock-screen` use).
+#[cfg(not(target_os = "macos"))]
+fn observe_wake() {}
+
+#[cfg(target_os = "macos")]
 fn observe_wake() {
     use block2::RcBlock;
     use objc2_app_kit::{NSWorkspace, NSWorkspaceDidWakeNotification};

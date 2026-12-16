@@ -121,11 +121,16 @@ pub struct Places {
 
 impl Places {
     pub fn from_env(claude_bin: Option<PathBuf>, codex_bin: Option<PathBuf>) -> Places {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        let home = crate::util::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         Places { home, claude_bin, codex_bin }
     }
 
     fn app_support(&self) -> PathBuf {
+        // Claude for Windows keeps its settings in %APPDATA%\Claude.
+        #[cfg(windows)]
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("Claude");
+        }
         self.home.join("Library/Application Support/Claude")
     }
 }

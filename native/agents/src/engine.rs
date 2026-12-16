@@ -947,7 +947,7 @@ impl State {
             }
             "commands.list" => {
                 let cwd = p.get("cwd").and_then(Value::as_str).filter(|_| src == Source::Local).map(PathBuf::from).filter(|c| c.is_dir()).or_else(|| p.get("threadId").and_then(Value::as_str).and_then(|t| self.work_dir(t).ok()));
-                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                let home = crate::util::home_dir().unwrap_or_default();
                 Ok(json!({ "commands": commands::list(&home, cwd.as_deref(), &self.claude_commands) }))
             }
             "system.pickFiles" => match (src, self.cfg.folder_picker.clone()) {
@@ -1417,7 +1417,7 @@ impl State {
         let model = texted_job_model(how.model.as_deref(), &agent);
         // A make job works in its own fresh folder, ~/FeedHQ/Made/<folder>.
         let cwd = if make {
-            let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| "Billable can't find your home folder.".to_string())?;
+            let home = crate::util::home_dir().ok_or_else(|| "Billable can't find your home folder.".to_string())?;
             let dir = crate::texting::fresh_folder(&home.join("FeedHQ/Made"), how.folder.as_deref().unwrap_or("made"));
             std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make the folder for this job ({e})."))?;
             Some(dir.to_string_lossy().into_owned())

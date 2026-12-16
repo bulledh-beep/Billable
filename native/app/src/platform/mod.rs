@@ -1,10 +1,17 @@
-//! macOS glue: the main window, the menu bar item, the app menu, the global
-//! shortcut, `billable://` links and the About panel.
+//! Platform glue: the main window, the menu bar (or taskbar tray) item, the
+//! app menu, the global shortcut, `billable://` links and the About panel.
 
 pub mod menus;
+#[cfg(target_os = "macos")]
+#[path = "pdf_mac.rs"]
+pub mod pdf;
+#[cfg(not(target_os = "macos"))]
+#[path = "pdf_windows.rs"]
 pub mod pdf;
 pub mod secrets;
 pub mod tray;
+#[cfg(windows)]
+pub mod windows;
 
 use std::{cell::RefCell, time::Duration};
 
@@ -135,7 +142,39 @@ pub fn take_phone_connect() -> Option<String> {
     PENDING_CONNECT.with(|p| p.borrow_mut().take())
 }
 
+/// Options for a file only this account may read: `0600` on the Mac; on
+/// Windows the user's own profile folder already keeps others out.
+pub fn private_file() -> std::fs::OpenOptions {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
+    o
+}
+
+/// Open a web address in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(windows)]
+    windows::shell_open(url);
+}
+
+/// Windows: Billable's own About box (version and copyright).
+#[cfg(not(target_os = "macos"))]
+pub fn about_panel(cx: &mut App) {
+    show_main_window(cx);
+    let version = env!("CARGO_PKG_VERSION");
+    with_main_window(cx, |w, cx| {
+        let _ = w.prompt(gpui::PromptLevel::Info, "Billable", Some(&format!("Version {version}\nTrack time. Invoice clients. Estimate your tax set-aside.")), &["OK"], cx);
+    });
+}
+
 /// The standard About panel (Electron's `role: 'about'`).
+#[cfg(target_os = "macos")]
 pub fn about_panel(_cx: &mut App) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSApplication;
@@ -151,13 +190,15 @@ pub fn updater_check_from_menu(cx: &mut App) {
     crate::services::updater::check_from_menu(cx);
 }
 
-/// ⌘⇧Space anywhere: stop a running timer, else bring Billable forward.
+/// ⌘⇧Space anywhere (Ctrl+Shift+Space on Windows, where Windows+Shift+Space
+/// belongs to the system): stop a running timer, else bring Billable forward.
 fn register_hotkey() {
     match GlobalHotKeyManager::new() {
         Ok(manager) => {
-            let key = HotKey::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::Space);
+            let modifier = if cfg!(target_os = "macos") { Modifiers::SUPER } else { Modifiers::CONTROL };
+            let key = HotKey::new(Some(modifier | Modifiers::SHIFT), Code::Space);
             if let Err(e) = manager.register(key) {
-                eprintln!("Couldn't register ⌘⇧Space: {e}");
+                eprintln!("Couldn't register the timer shortcut: {e}");
             }
             HOTKEYS.with(|h| *h.borrow_mut() = Some(manager));
         }
