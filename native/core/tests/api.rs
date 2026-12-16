@@ -123,6 +123,8 @@ fn export_and_import() {
     let b = Db::open(dir.join("b.db"), clock).unwrap();
     let names: Vec<String> = b.list_clients().unwrap().into_iter().map(|c| c.name.clone()).collect();
     assert_eq!(names, ["Exported"]);
+    // Windows can't delete a database that's still open.
+    drop(b);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -151,6 +153,8 @@ fn switching_profiles_stops_the_timer() {
     let e = default_db.get_time_entry(started.id).unwrap().unwrap();
     assert_eq!((e.end_time.as_deref(), e.duration_minutes), (Some("2026-11-05T18:35:00.000Z"), 5.0));
     assert!(profiles.switch_profile("nope", &mut db, &mut timer).is_err());
+    // Windows can't delete a database that's still open.
+    drop((db, default_db, timer));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -189,5 +193,10 @@ fn data_folder_honours_the_env_hook() {
     std::env::set_var("BILLABLE_USER_DATA", "/tmp/somewhere-else");
     assert_eq!(user_data_dir(), PathBuf::from("/tmp/somewhere-else"));
     std::env::remove_var("BILLABLE_USER_DATA");
-    assert!(user_data_dir().ends_with("Library/Application Support/Billable"));
+    if cfg!(windows) {
+        let appdata = PathBuf::from(std::env::var_os("APPDATA").unwrap());
+        assert_eq!(user_data_dir(), appdata.join("Billable"));
+    } else {
+        assert!(user_data_dir().ends_with("Library/Application Support/Billable"));
+    }
 }
