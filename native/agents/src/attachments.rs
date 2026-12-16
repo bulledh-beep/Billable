@@ -232,7 +232,9 @@ pub fn project_files(root: &Path) -> Vec<String> {
                     stack.push(path);
                 }
             } else if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().to_string());
+                // Project paths always use `/`, as git and FeedHQ write them.
+                let rel = rel.to_string_lossy().to_string();
+                out.push(if cfg!(windows) { rel.replace('\\', "/") } else { rel });
                 if out.len() >= MAX_LISTED {
                     return out;
                 }
@@ -296,7 +298,7 @@ pub fn search(root: &Path, files: &[String], query: &str, limit: usize) -> Vec<V
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
     hits.into_iter()
         .take(limit)
-        .map(|(_, rel, folder)| json!({ "path": root.join(rel).to_string_lossy(), "rel": rel, "folder": folder }))
+        .map(|(_, rel, folder)| json!({ "path": root.join(rel.split('/').collect::<std::path::PathBuf>()).to_string_lossy(), "rel": rel, "folder": folder }))
         .collect()
 }
 
@@ -360,7 +362,7 @@ mod tests {
         let hits = search(Path::new("/w"), &files, "proto", 10);
         let rels: Vec<&str> = hits.iter().map(|h| h["rel"].as_str().unwrap()).collect();
         assert_eq!(&rels[..2], ["docs/agents/protocol.md", "src/lib/agents/protocol.ts"]);
-        assert_eq!(hits[0]["path"], "/w/docs/agents/protocol.md");
+        assert_eq!(hits[0]["path"], Path::new("/w").join("docs").join("agents").join("protocol.md").to_string_lossy().as_ref());
         let tools = search(Path::new("/w"), &files, "agtools", 10);
         assert_eq!(tools[0]["rel"], "src/components/agent-tools.tsx");
         let folders = search(Path::new("/w"), &files, "src/lib", 10);

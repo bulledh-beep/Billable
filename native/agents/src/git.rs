@@ -308,7 +308,9 @@ fn hex(bytes: &[u8]) -> String {
 /// `root/path`, refusing anything that climbs out of `root`.
 pub fn safe_join(root: &Path, path: &str) -> Result<PathBuf, String> {
     let p = Path::new(path);
-    if p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    // Also anything rooted ("/etc/passwd" or "C:..." on Windows, where those
+    // aren't "absolute" but still replace the folder when joined).
+    if p.is_absolute() || p.has_root() || p.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))) {
         return Err(format!("{path} isn't inside this folder."));
     }
     Ok(root.join(p))

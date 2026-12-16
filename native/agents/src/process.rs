@@ -264,6 +264,7 @@ mod tests {
         let p = child_path(Some(Path::new("/some/where/claude")));
         let dirs: Vec<PathBuf> = std::env::split_paths(&p).collect();
         assert_eq!(dirs[0], PathBuf::from("/some/where"));
+        #[cfg(not(windows))]
         assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
         assert_eq!(version_key("v22.11.3"), (22, 11, 3));
         assert_eq!(last_error_line("a\nError: boom\n\n").as_deref(), Some("Error: boom"));

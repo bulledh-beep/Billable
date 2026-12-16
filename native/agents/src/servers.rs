@@ -126,10 +126,10 @@ impl Places {
     }
 
     fn app_support(&self) -> PathBuf {
-        // Claude for Windows keeps its settings in %APPDATA%\Claude.
-        #[cfg(windows)]
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("Claude");
+        // Claude for Windows keeps its settings in %APPDATA%\Claude, which
+        // is AppData\Roaming in the home folder.
+        if cfg!(windows) {
+            return self.home.join("AppData").join("Roaming").join("Claude");
         }
         self.home.join("Library/Application Support/Claude")
     }
@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn fills_in_an_app_extensions_command_and_settings() {
         let home = temp_home();
-        let base = home.join("Library/Application Support/Claude");
+        let base = home.join(if cfg!(windows) { "AppData/Roaming/Claude" } else { "Library/Application Support/Claude" });
         let ext = base.join("Claude Extensions/com.example.resolve");
         std::fs::create_dir_all(&ext).unwrap();
         std::fs::create_dir_all(base.join("Claude Extensions Settings")).unwrap();
@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn app_servers_say_where_they_were_copied() {
         let home = temp_home();
-        let base = home.join("Library/Application Support/Claude");
+        let base = home.join(if cfg!(windows) { "AppData/Roaming/Claude" } else { "Library/Application Support/Claude" });
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("claude_desktop_config.json"), json!({"mcpServers": {"Control Chrome": {"command": "node", "args": ["c.js"]}}}).to_string()).unwrap();
         std::fs::write(home.join(".claude.json"), json!({"mcpServers": {"control-chrome": {"command": "node", "args": ["c.js"]}}}).to_string()).unwrap();
