@@ -297,9 +297,6 @@ jobs:
         run: cargo test -p billable-core -p billable
 
       - name: Agents engine tests (Windows)
-        # Much of the agents engine drives Mac-only tools; this run reports
-        # what works on Windows without holding up the build.
-        continue-on-error: true
         run: cargo test -p billable-agents
 
       - name: Build billable.exe (${{ env.PROFILE }} profile)
