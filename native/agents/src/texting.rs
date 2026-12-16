@@ -139,6 +139,13 @@ pub trait Messages: Send + 'static {
     fn tapback(&mut self, _row: i64, _kind: &str) -> Result<(), Tapback> {
         Err(Tapback::Unavailable)
     }
+    /// Send `body` as a threaded reply under the person's text at row `row`
+    /// (Messages' Reply). Ok once Messages has a text from this Mac in that
+    /// conversation, threaded or not; Err only when nothing went, so the
+    /// caller can send it the usual way without sending it twice.
+    fn reply(&mut self, _row: i64, _body: &str) -> Result<(), Tapback> {
+        Err(Tapback::Unavailable)
+    }
 }
 
 /// Why a tapback wasn't added.
@@ -612,9 +619,29 @@ impl Run {
                     .and_then(Value::as_array)
                     .map(|list| list.iter().take(MAX_FILES).filter_map(|f| Some((f.get("url")?.as_str()?.to_string(), f.get("name").and_then(Value::as_str).unwrap_or("file").to_string()))).collect())
                     .unwrap_or_default();
+                // `replyTo`: an answer to one of the person's earlier texts goes under that
+                // text (Messages' Reply), to the person only, words only; if Messages won't,
+                // it goes as a normal text.
+                let reply_row = out
+                    .get("replyTo")
+                    .and_then(|r| r.get("externalId"))
+                    .and_then(Value::as_str)
+                    .and_then(|r| r.parse::<i64>().ok())
+                    .filter(|_| files.is_empty() && !text.trim().is_empty() && to.is_some() && to == saved.handle);
                 let result = match (&to, enabled) {
                     (Some(_), true) if !breaker.allow(Instant::now()) => Err(crate::breaker::TRIPPED.to_string()),
-                    (Some(h), true) => self.send_out(h, text, id, &files),
+                    (Some(h), true) => match reply_row {
+                        Some(row) => match self.messages.reply(row, text) {
+                            Ok(()) => Ok(()),
+                            Err(why) => {
+                                if why == Tapback::NeedsAccessibility {
+                                    tapbacks = Some("needs_accessibility");
+                                }
+                                self.send_out(h, text, id, &files)
+                            }
+                        },
+                        None => self.send_out(h, text, id, &files),
+                    },
                     _ => Err("Texting is off.".to_string()),
                 };
                 if let Err(e) = &result {
@@ -956,6 +983,76 @@ impl Messages for MacMessages {
         Err(Tapback::Unavailable)
     }
 
+    fn reply(&mut self, row: i64, body: &str) -> Result<(), Tapback> {
+        let target = reply_target(&self.db, row).ok_or(Tapback::Unavailable)?;
+        Command::new("/usr/bin/open").arg(format!("imessage://{}", target.handle)).output().map_err(|_| Tapback::Unavailable)?;
+        std::thread::sleep(Duration::from_millis(900));
+        // Find their text in the conversation by its first words, open its menu
+        // (what a right-click does), pick Reply, paste the words and send. The
+        // words go in through the clipboard (kept and put back), never into the script.
+        let script = [
+            "on run argv",
+            "set quote to item 1 of argv",
+            "set body to item 2 of argv",
+            "set saved to missing value",
+            "try",
+            "set saved to the clipboard",
+            "end try",
+            "tell application \"Messages\" to activate",
+            "delay 0.4",
+            "set found to false",
+            "tell application \"System Events\" to tell process \"Messages\"",
+            "set frontmost to true",
+            "set bubbles to (every UI element of (entire contents of window 1) whose (description contains quote or value contains quote))",
+            "if (count of bubbles) > 0 then",
+            "set bubble to last item of bubbles",
+            "perform action \"AXShowMenu\" of bubble",
+            "delay 0.4",
+            "try",
+            "click (first menu item of menu 1 of bubble whose name starts with \"Reply\")",
+            "set found to true",
+            "on error",
+            "key code 53",
+            "end try",
+            "end if",
+            "if found then",
+            "delay 0.4",
+            "set the clipboard to body",
+            "keystroke \"v\" using command down",
+            "delay 0.2",
+            "key code 36",
+            "end if",
+            "end tell",
+            "if saved is not missing value then",
+            "delay 0.3",
+            "set the clipboard to saved",
+            "end if",
+            "if found then return \"sent\"",
+            "return \"no bubble\"",
+            "end run",
+        ];
+        let mut cmd = Command::new("/usr/bin/osascript");
+        for line in script {
+            cmd.arg("-e").arg(line);
+        }
+        let out = cmd.arg(&target.quote).arg(body).output().map_err(|_| Tapback::Unavailable)?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if ["assistive access", "-1719", "-25211", "-1743", "Not authorized"].iter().any(|m| err.contains(m)) {
+                return Err(Tapback::NeedsAccessibility);
+            }
+        }
+        // Ok once anything from this Mac landed in that conversation since: a
+        // reply that went unthreaded still went, and mustn't go twice.
+        for _ in 0..25 {
+            if reply_landed(&self.db, target.chat, target.top) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err(Tapback::Unavailable)
+    }
+
     fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
         read_chat_db_opts(&self.db, handles, after, true, self.groups)
     }
@@ -1028,6 +1125,72 @@ pub fn tapback_target(db: &Path, row: i64) -> Option<(String, String, i64)> {
         .query_row("SELECT COALESCE(cache_roomnames, '') <> '' FROM message WHERE ROWID = ?1", [row], |r| r.get(0))
         .unwrap_or(false);
     (from_me == 0 && !in_group && newest == Some(row)).then_some((guid, handle, top))
+}
+
+/// What a threaded reply under row `row` needs: the person's handle, its
+/// conversation, the first words of their text to find it on screen, and the
+/// newest row id now. Only a text the person sent, in their own conversation
+/// (never a group), with words to find it by.
+pub struct ReplyTarget {
+    pub handle: String,
+    pub chat: i64,
+    pub quote: String,
+    pub top: i64,
+}
+
+#[allow(clippy::type_complexity)]
+pub fn reply_target(db: &Path, row: i64) -> Option<ReplyTarget> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let (text, blob, from_me, handle, chat, rooms): (Option<String>, Option<Vec<u8>>, i64, Option<String>, i64, Option<String>) = conn
+        .query_row(
+            "SELECT m.text, m.attributedBody, m.is_from_me, h.id, j.chat_id, m.cache_roomnames FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id \
+             JOIN chat_message_join j ON j.message_id = m.ROWID WHERE m.ROWID = ?1",
+            [row],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()
+        .ok()??;
+    let top: i64 = conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).ok()?;
+    let handle = handle.filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || "+@._-".contains(c)))?;
+    let words = text.filter(|t| !t.trim().is_empty()).or_else(|| blob.as_deref().and_then(attributed_text))?;
+    let quote = reply_quote(&words)?;
+    (from_me == 0 && rooms.unwrap_or_default().is_empty()).then_some(ReplyTarget { handle, chat, quote, top })
+}
+
+/// The first words of a text, to find its bubble by: up to 40 characters,
+/// cut at a word, on one line. None when there's too little to go on.
+pub fn reply_quote(text: &str) -> Option<String> {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = one.replace('"', "");
+    if one.chars().count() < 4 {
+        return None;
+    }
+    let mut out = String::new();
+    for word in one.split(' ') {
+        if !out.is_empty() && out.chars().count() + 1 + word.chars().count() > 40 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    Some(out.chars().take(40).collect())
+}
+
+/// Whether a text from this Mac reached conversation `chat` after row `after`.
+pub fn reply_landed(db: &Path, chat: i64, after: i64) -> bool {
+    use rusqlite::{Connection, OpenFlags};
+    let Ok(conn) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return false };
+    conn.query_row(
+        "SELECT COUNT(*) FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID \
+         WHERE m.ROWID > ?1 AND j.chat_id = ?2 AND m.is_from_me = 1 AND COALESCE(m.associated_message_type, 0) = 0",
+        rusqlite::params![after, chat],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
 }
 
 /// Whether this Mac's tapback `kind` on the text `guid` is in Messages'
@@ -1540,8 +1703,17 @@ mod tests {
         sent: Arc<Mutex<Vec<(String, String)>>>,
         taps: Arc<Mutex<Vec<(i64, String)>>>,
         files: Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+        replies: Arc<Mutex<Vec<(i64, String)>>>,
     }
     impl Messages for FakeMessages {
+        fn reply(&mut self, row: i64, body: &str) -> Result<(), Tapback> {
+            // Row 404 stands for a text Messages can't find: the answer goes as a normal text.
+            if row == 404 {
+                return Err(Tapback::Unavailable);
+            }
+            self.replies.lock().unwrap().push((row, body.into()));
+            Ok(())
+        }
         fn send_file(&mut self, handle: &str, path: &Path) -> Result<(), String> {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             self.files.lock().unwrap().push((handle.into(), name, std::fs::read(path).unwrap()));
@@ -1609,7 +1781,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("billable-texting-run-{}", std::process::id()));
         let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let engine = Arc::new(FakeEngine(Mutex::default(), Mutex::default()));
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: sent.clone(), taps: Arc::default(), files: Arc::default(), replies: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), Some("Mac".into()));
         let began = Instant::now();
         while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(50));
@@ -1680,7 +1852,7 @@ mod tests {
         ]);
         let engine = Arc::new(FlakyEngine(Mutex::default(), Mutex::new(plan)));
         let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::default();
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: Arc::default(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), None);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox, sent: Arc::default(), taps: Arc::default(), files: Arc::default(), replies: Arc::default() }), &origin, "bhq_test", dir.join("texting.json"), None);
         let began = Instant::now();
         while !link.status().refused && began.elapsed() < Duration::from_secs(40) {
             std::thread::sleep(Duration::from_millis(50));
@@ -1739,7 +1911,10 @@ mod tests {
                             {"id":"00000000-0000-0000-0000-000000000003","body":"","attachments":[
                                 {"url":format!("{files_at}/files/1"),"name":"Slide 1.png","mime":"image/png"},
                                 {"url":format!("{files_at}/files/2"),"name":"../slide 2.png","mime":"image/png"},
-                                {"url":"ftp://nope/3","name":"bad","mime":"image/png"}]}],
+                                {"url":"ftp://nope/3","name":"bad","mime":"image/png"}]},
+                            {"id":"00000000-0000-0000-0000-000000000004","body":"Yes, Friday works","replyTo":{"externalId":"9","quote":"can we do Friday"}},
+                            {"id":"00000000-0000-0000-0000-000000000005","body":"Done","replyTo":{"externalId":"404","quote":"gone"}},
+                            {"id":"00000000-0000-0000-0000-000000000006","body":"Hi again","to":"+15550001111","replyTo":{"externalId":"11","quote":"hey"}}],
                         "starts":[],"nextPollSeconds":120}),
                     _ => {
                         write_response(&mut w, 401, &[], b"{}", false).unwrap();
@@ -1755,7 +1930,8 @@ mod tests {
         let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![], chat: None }]));
         let (sent, taps): (Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Vec<(i64, String)>>>) = Default::default();
         let files: Arc<Mutex<Vec<(String, String, Vec<u8>)>>> = Arc::default();
-        let messages = FakeMessages { inbox: inbox.clone(), sent: sent.clone(), taps: taps.clone(), files: files.clone() };
+        let replies: Arc<Mutex<Vec<(i64, String)>>> = Arc::default();
+        let messages = FakeMessages { inbox: inbox.clone(), sent: sent.clone(), taps: taps.clone(), files: files.clone(), replies: replies.clone() };
         std::env::set_var("BILLABLE_TEXT_FILES", dir.join("sent"));
         let link = TextLink::start_with(Arc::new(FakeEngine(Mutex::default(), Mutex::default())), Box::new(messages), &origin, "bhq_test", state.clone(), None);
         let began = Instant::now();
@@ -1776,7 +1952,17 @@ mod tests {
         assert!(bodies[1].1.get("tapbacks").is_none());
         // One real tapback (asked twice, and an unknown kind skipped), and the reply goes to the guest.
         assert_eq!(*taps.lock().unwrap(), vec![(11, "love".to_string())]);
-        assert_eq!(*sent.lock().unwrap(), vec![("+15550001111".to_string(), "Hi Sam".to_string())]);
+        // Threaded replies go under the person's own text; one Messages can't find goes as
+        // a normal text, and a guest never gets one.
+        assert_eq!(*replies.lock().unwrap(), vec![(9, "Yes, Friday works".to_string())]);
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![
+                ("+15550001111".to_string(), "Hi Sam".to_string()),
+                ("+15551234567".to_string(), "Done".to_string()),
+                ("+15550001111".to_string(), "Hi again".to_string())
+            ]
+        );
         assert_eq!(bodies[2].1["tapbacks"], "ok");
         // Pictures go as files, in order, with no empty text before them;
         // the bad link fails the item.
@@ -1897,6 +2083,41 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_text_a_reply_goes_under() {
+        let dir = std::env::temp_dir().join(format!("billable-texting-reply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = chat_db(&dir);
+        add(
+            &db,
+            "ALTER TABLE message ADD COLUMN associated_message_type INTEGER;
+             CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+             INSERT INTO chat_message_join VALUES (1, 1);
+             INSERT INTO message VALUES (2, 'Can we   do \"Friday\" instead of Thursday for the Kidde shoot please', NULL, 1, 0, NULL, 0);
+             INSERT INTO message VALUES (3, 'from the Mac', NULL, 1, 1, NULL, 0);
+             INSERT INTO message VALUES (4, 'in the group chat', NULL, 1, 0, 'chat42', 0);
+             INSERT INTO message VALUES (5, 'ok', NULL, 1, 0, NULL, 0);
+             INSERT INTO chat_message_join VALUES (1, 2), (1, 3), (7, 4), (1, 5);",
+        );
+        let t = reply_target(&db, 2).unwrap();
+        assert_eq!((t.handle.as_str(), t.chat, t.quote.as_str(), t.top), ("+15551234567", 1, "Can we do Friday instead of Thursday for", 5));
+        // Never under this Mac's own text, a group text, one too short to find, or one that's gone.
+        assert!(reply_target(&db, 3).is_none());
+        assert!(reply_target(&db, 4).is_none());
+        assert!(reply_target(&db, 5).is_none());
+        assert!(reply_target(&db, 99).is_none());
+        assert_eq!(reply_quote("  hey\nthere  "), Some("hey there".into()));
+        assert_eq!(reply_quote("yo"), None);
+        assert_eq!(reply_quote(&"a".repeat(60)).unwrap().chars().count(), 40);
+        // Landed once this Mac's text is in that conversation after the top row.
+        assert!(!reply_landed(&db, 1, 5));
+        add(&db, "INSERT INTO message VALUES (6, 'Yes, Friday works', NULL, 1, 1, NULL, 0); INSERT INTO chat_message_join VALUES (1, 6);");
+        assert!(reply_landed(&db, 1, 5));
+        assert!(!reply_landed(&db, 7, 5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn finds_the_newest_text_for_a_tapback() {
         let dir = std::env::temp_dir().join(format!("billable-texting-tap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1979,7 +2200,7 @@ mod tests {
             }
             assert!(f(&link.status()), "{:?}", link.status());
         };
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", state.clone(), None);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default(), files: Arc::default(), replies: Arc::default() }), &origin, "bhq_test", state.clone(), None);
         wait(&link, &|s| !s.here);
         assert_eq!(link.status().elsewhere.as_deref(), Some("Mac mini"));
         assert!(!link.status().enabled);
@@ -1998,7 +2219,7 @@ mod tests {
             assert_eq!(all[n - 1]["texting"], "off");
         }
         drop(link);
-        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default(), files: Arc::default() }), &origin, "bhq_test", state, None);
+        let link = TextLink::start_with(engine.clone(), Box::new(FakeMessages { inbox: Arc::default(), sent: sent.clone(), taps: Arc::default(), files: Arc::default(), replies: Arc::default() }), &origin, "bhq_test", state, None);
         assert!(link.status().off);
         let began = Instant::now();
         while bodies.lock().unwrap().len() <= n && began.elapsed() < Duration::from_secs(20) {
