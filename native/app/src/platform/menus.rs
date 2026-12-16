@@ -38,26 +38,31 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
-    // ⌘ on the Mac is Ctrl on Windows ("secondary"); Windows has no Hide,
-    // and full screen is F11 there.
+    // ⌘ on the Mac is Ctrl on Windows; Windows has no Hide, and full screen
+    // is F11 there.
+    macro_rules! k {
+        ($rest:literal) => {
+            if cfg!(target_os = "macos") { concat!("cmd-", $rest) } else { concat!("ctrl-", $rest) }
+        };
+    }
     let mut keys = vec![
-        KeyBinding::new("secondary-,", OpenSettings, None),
-        KeyBinding::new("secondary-q", Quit, None),
-        KeyBinding::new("secondary-n", NewClient, None),
-        KeyBinding::new("secondary-shift-n", NewProject, None),
-        KeyBinding::new("secondary-t", NewTimeEntry, None),
-        KeyBinding::new("secondary-shift-i", NewInvoice, None),
-        KeyBinding::new("secondary-w", CloseWindow, None),
-        KeyBinding::new("secondary-shift-p", TogglePauseTimer, None),
-        KeyBinding::new("secondary-shift-s", StopTimer, None),
-        KeyBinding::new("secondary-1", GoDashboard, None),
-        KeyBinding::new("secondary-2", GoClients, None),
-        KeyBinding::new("secondary-3", GoProjects, None),
-        KeyBinding::new("secondary-4", GoTime, None),
-        KeyBinding::new("secondary-5", GoBilling, None),
-        KeyBinding::new("secondary-6", GoReports, None),
-        KeyBinding::new("secondary-7", GoContent, None),
-        KeyBinding::new("secondary-m", Minimize, None),
+        KeyBinding::new(k!(","), OpenSettings, None),
+        KeyBinding::new(k!("q"), Quit, None),
+        KeyBinding::new(k!("n"), NewClient, None),
+        KeyBinding::new(k!("shift-n"), NewProject, None),
+        KeyBinding::new(k!("t"), NewTimeEntry, None),
+        KeyBinding::new(k!("shift-i"), NewInvoice, None),
+        KeyBinding::new(k!("w"), CloseWindow, None),
+        KeyBinding::new(k!("shift-p"), TogglePauseTimer, None),
+        KeyBinding::new(k!("shift-s"), StopTimer, None),
+        KeyBinding::new(k!("1"), GoDashboard, None),
+        KeyBinding::new(k!("2"), GoClients, None),
+        KeyBinding::new(k!("3"), GoProjects, None),
+        KeyBinding::new(k!("4"), GoTime, None),
+        KeyBinding::new(k!("5"), GoBilling, None),
+        KeyBinding::new(k!("6"), GoReports, None),
+        KeyBinding::new(k!("7"), GoContent, None),
+        KeyBinding::new(k!("m"), Minimize, None),
     ];
     if cfg!(target_os = "macos") {
         keys.extend([
