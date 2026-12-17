@@ -11,8 +11,25 @@ args = sys.argv[1:]
 
 
 def log(kind, value):
-    with open(LOG, "a") as f:
-        f.write(json.dumps({"kind": kind, "value": value}) + "\n")
+    # One whole line per write, under a lock: workers share this log, and
+    # Windows doesn't keep appends from different processes apart.
+    line = (json.dumps({"kind": kind, "value": value}) + "\n").encode()
+    lock = LOG + ".lock"
+    for _ in range(500):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            time.sleep(0.01)
+    else:
+        fd = None
+    try:
+        with open(LOG, "ab") as f:
+            f.write(line)
+    finally:
+        if fd is not None:
+            os.close(fd)
+            os.remove(lock)
 
 
 def out(obj):

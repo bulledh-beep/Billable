@@ -78,7 +78,9 @@ impl Git {
         dirs.extend(process::candidate_dirs());
         let tools = ["/Library/Developer/CommandLineTools/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git"];
         let stub_ok = !cfg!(target_os = "macos") || tools.iter().any(|t| Path::new(t).exists());
-        dirs.into_iter().map(|d| d.join("git")).find(|p| p.is_file() && (stub_ok || p != Path::new("/usr/bin/git"))).map(|bin| Git { bin })
+        // git.exe on Windows (Git for Windows puts its cmd folder on PATH).
+        let name = if cfg!(windows) { "git.exe" } else { "git" };
+        dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file() && (stub_ok || p != Path::new("/usr/bin/git"))).map(|bin| Git { bin })
     }
 
     pub fn at(bin: PathBuf) -> Git {

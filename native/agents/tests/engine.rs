@@ -555,7 +555,10 @@ fn folders_and_bulk_delete() {
     h.ok("turn.send", json!({"threadId": cl, "text": "hello"}));
     assert_eq!(h.finished(mark, &cl)["status"], "done");
     let cwds: Vec<String> = h.log("claude").into_iter().filter(|l| l["kind"] == "cwd").map(|l| l["value"].as_str().unwrap().to_string()).collect();
-    assert_eq!(cwds, vec![std::fs::canonicalize(&site).unwrap().to_string_lossy().to_string()]);
+    // The same folder, however each side spells it (macOS's /private, or
+    // Windows' short names and \\?\ prefix).
+    assert_eq!(cwds.len(), 1);
+    assert_eq!(std::fs::canonicalize(&cwds[0]).unwrap(), std::fs::canonicalize(&site).unwrap());
     let cx = id_of(&h.ok("thread.create", json!({"agent": "codex", "model": "gpt-6.1-sol", "cwd": site_s})));
     let mark = h.events.len();
     h.ok("turn.send", json!({"threadId": cx, "text": "hello"}));
