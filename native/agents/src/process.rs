@@ -185,9 +185,64 @@ fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
 /// as it is, apart from a widened PATH: no token or API key is added (one
 /// the person already has in their environment stays theirs).
 pub fn agent_command(binary: &Path, cwd: &Path) -> Command {
-    let mut cmd = Command::new(binary);
+    let mut cmd = match npm_shim_target(binary) {
+        // Windows: npm installs `claude.cmd`, a batch file, and a batch file
+        // can't safely take a prompt or JSON as arguments (Rust refuses
+        // them). Run the script it points at with its interpreter instead.
+        Some((program, script)) => {
+            let mut c = Command::new(program);
+            c.arg(script);
+            c
+        }
+        None => Command::new(binary),
+    };
     cmd.current_dir(cwd).env("PATH", child_path(Some(binary)));
     cmd
+}
+
+/// For an npm `.cmd` shim (cmd-shim's format): the interpreter (`node`, or
+/// the `node.exe` beside the shim) and the script it runs.
+fn npm_shim_target(binary: &Path) -> Option<(PathBuf, PathBuf)> {
+    let ext = binary.extension()?.to_string_lossy().to_ascii_lowercase();
+    if ext != "cmd" && ext != "bat" {
+        return None;
+    }
+    let meta = std::fs::metadata(binary).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(binary).ok()?;
+    let (interpreter, script) = parse_npm_shim(&text, binary.parent()?)?;
+    let program = if interpreter.is_absolute() { Some(interpreter) } else { find_binary(&interpreter.to_string_lossy(), false) }?;
+    script.is_file().then_some((program, script))
+}
+
+/// Read cmd-shim's `"%_prog%"  "%dp0%\path\to\script.js" %*` line: the
+/// script, and `_prog`'s fallback (`node`), or `%dp0%\node.exe` when the
+/// shim's folder has one.
+fn parse_npm_shim(text: &str, dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let expand = |s: &str| -> PathBuf {
+        let rest = s.replace("%~dp0", "%dp0%");
+        let rest = rest.strip_prefix("%dp0%").map(|r| r.trim_start_matches(['\\', '/']));
+        match rest {
+            Some(r) => r.split(['\\', '/']).filter(|p| !p.is_empty()).fold(dir.to_path_buf(), |acc, p| acc.join(p)),
+            None => PathBuf::from(s),
+        }
+    };
+    let after = &text[text.find("\"%_prog%\"")? + "\"%_prog%\"".len()..];
+    let start = after.find('"')? + 1;
+    let end = start + after[start..].find('"')?;
+    let script = expand(&after[start..end]);
+    let mut interpreter = None;
+    for part in text.split("SET \"_prog=").skip(1) {
+        let value = part.split('"').next().unwrap_or("");
+        if !value.contains("dp0") && !value.is_empty() {
+            interpreter = Some(PathBuf::from(value));
+        }
+    }
+    let local_node = dir.join("node.exe");
+    let interpreter = if local_node.is_file() { local_node } else { interpreter? };
+    Some((interpreter, script))
 }
 
 /// Read a child's stdout line by line on its own thread, calling `on_line`
@@ -257,6 +312,18 @@ mod tests {
         let started = Instant::now();
         assert!(run_with_timeout(Command::new("sh").args(["-c", "sleep 5"]), Duration::from_millis(200)).is_none());
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// cmd-shim's Windows shim, as npm writes it for `claude`.
+    pub const NPM_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
+
+    #[test]
+    fn reads_npms_windows_shim() {
+        let dir = Path::new("/npm");
+        let (interp, script) = parse_npm_shim(NPM_SHIM, dir).unwrap();
+        assert_eq!(interp, PathBuf::from("node"));
+        assert_eq!(script, dir.join("node_modules").join("@anthropic-ai").join("claude-code").join("cli.js"));
+        assert!(parse_npm_shim("@echo hello", dir).is_none());
     }
 
     #[test]

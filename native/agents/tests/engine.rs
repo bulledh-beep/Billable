@@ -32,7 +32,8 @@ fn python_available() -> bool {
 }
 
 /// Where a fake CLI is: the script itself, or on Windows (which can't run
-/// a script by its `#!` line) a `.cmd` beside it that runs it with Python.
+/// a script by its `#!` line) an npm-style `.cmd` beside it that runs it
+/// with Python.
 fn fake_path(dir: &Path, name: &str) -> PathBuf {
     if cfg!(windows) {
         dir.join(format!("{name}.cmd"))
@@ -47,7 +48,12 @@ fn install_fake(dir: &Path, name: &str) -> PathBuf {
     std::fs::copy(&src, &dst).unwrap();
     if cfg!(windows) {
         let cmd = fake_path(dir, name);
-        std::fs::write(&cmd, format!("@python3 \"%~dp0{name}\" %*\r\n")).unwrap();
+        // The shape npm's cmd-shim writes (as for claude.cmd), with Python
+        // in place of Node, so the engine runs it the way it runs npm's.
+        let shim = format!(
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=python3\"\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\{name}\" %*\r\n"
+        );
+        std::fs::write(&cmd, shim).unwrap();
         return cmd;
     }
     #[cfg(unix)]
