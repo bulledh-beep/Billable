@@ -685,8 +685,8 @@ fn orchestrator_runs_workers() {
     assert_eq!(with_billable.len(), 1);
     assert_eq!(launches.iter().filter(|a| prompt(a).contains("You are a job")).count(), 5);
     assert!(launches.iter().all(|a| a.windows(2).any(|w| w == ["--allowedTools", "mcp__billable"])));
-    let canon = std::fs::canonicalize(&site).unwrap().to_string_lossy().to_string();
-    assert!(h.log("claude").iter().filter(|l| l["kind"] == "cwd").all(|l| l["value"] == json!(canon)));
+    let canon = std::fs::canonicalize(&site).unwrap();
+    assert!(h.log("claude").iter().filter(|l| l["kind"] == "cwd").all(|l| std::fs::canonicalize(l["value"].as_str().unwrap()).unwrap() == canon));
 
     // Nothing starts outside a turn the person sent
     let cfg: Value = serde_json::from_str(&with_billable[0][with_billable[0].iter().position(|x| x == "--mcp-config").unwrap() + 1]).unwrap();

@@ -211,9 +211,9 @@ while True:
     mid = "msg_%d" % turns
     if "edit the file" in asked:
         # An agent that changes the folder it runs in.
-        with open("a.txt", "w") as f:
+        with open("a.txt", "w", newline="\n") as f:
             f.write("one\nTWO\nthree\n")
-        with open("new.txt", "w") as f:
+        with open("new.txt", "w", newline="\n") as f:
             f.write("made by the agent\n")
         say(mid, "Edited")
         finish()
