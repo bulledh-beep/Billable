@@ -303,14 +303,20 @@ mod tests {
 
     #[test]
     fn finds_programs_and_runs_them() {
-        assert!(find_binary("sh", false).is_some());
+        // Windows' own shell there, as Git's sh can be slow to start on CI.
+        let (shell, flag, script, sleep) = if cfg!(windows) {
+            ("cmd", "/c", "echo out& echo err 1>&2& exit /b 3", "ping -n 6 127.0.0.1 >NUL")
+        } else {
+            ("sh", "-c", "echo out; echo err >&2; exit 3", "sleep 5")
+        };
+        assert!(find_binary(shell, false).is_some());
         assert!(find_binary("definitely-not-a-program-xyz", false).is_none());
-        let out = run_with_timeout(Command::new("sh").args(["-c", "echo out; echo err >&2; exit 3"]), Duration::from_secs(5)).unwrap();
+        let out = run_with_timeout(Command::new(shell).args([flag, script]), Duration::from_secs(5)).unwrap();
         assert_eq!(out.status, Some(3));
         assert_eq!(out.stdout.trim(), "out");
         assert_eq!(out.stderr.trim(), "err");
         let started = Instant::now();
-        assert!(run_with_timeout(Command::new("sh").args(["-c", "sleep 5"]), Duration::from_millis(200)).is_none());
+        assert!(run_with_timeout(Command::new(shell).args([flag, sleep]), Duration::from_millis(200)).is_none());
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
