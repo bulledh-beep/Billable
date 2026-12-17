@@ -1418,7 +1418,7 @@ impl State {
         // A make job works in its own fresh folder, ~/FeedHQ/Made/<folder>.
         let cwd = if make {
             let home = crate::util::home_dir().ok_or_else(|| "Billable can't find your home folder.".to_string())?;
-            let dir = crate::texting::fresh_folder(&home.join("FeedHQ/Made"), how.folder.as_deref().unwrap_or("made"));
+            let dir = crate::texting::fresh_folder(&home.join("FeedHQ").join("Made"), how.folder.as_deref().unwrap_or("made"));
             std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make the folder for this job ({e})."))?;
             Some(dir.to_string_lossy().into_owned())
         } else {
@@ -1452,7 +1452,7 @@ impl State {
     fn continue_make(&mut self, thread: &str, prompt: &str, how: &crate::texting::JobHow) -> Result<Option<String>, String> {
         let Ok(t) = self.thread(thread) else { return Ok(None) };
         // Only a chat that works in a make folder, on the same agent and the same bill.
-        let in_made = t.cwd.as_deref().is_some_and(|cwd| cwd.contains("/FeedHQ/Made/"));
+        let in_made = t.cwd.as_deref().is_some_and(|cwd| cwd.replace('\\', "/").contains("/FeedHQ/Made/"));
         let same_bill = match (&how.api_key, self.api_jobs.get(&t.id)) {
             (None, None) => true,
             (Some(_), Some(job)) => job.team == how.team,
