@@ -830,7 +830,7 @@ impl Render for SettingsPage {
         );
         block = block.child(section(&t, "Time and rates", None, vec![
             srow("Default hourly rate", Some("Used for new clients.".into()), div().w(r(40.)).child(TextField::new(&self.default_rate).leading_text("$").tabular())),
-            srow("Currency", None, div().w(r(40.)).child(currency)),
+            srow("Default currency", Some("Used for new clients and invoices.".into()), div().w(r(40.)).child(currency)),
             srow("Timer rounding", Some("Applied when a timer stops. Timers under a minute are always discarded.".into()), div().w(r(60.)).child(rounding)),
         ]));
 

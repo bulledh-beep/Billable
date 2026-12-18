@@ -134,6 +134,8 @@ pub struct InvoiceCreatePage {
     existing: Option<Invoice>,
     clients: Vec<Client>,
     tax: Option<TaxSettings>,
+    /// Settings' default currency (CAD unless changed), for new invoices.
+    default_currency: String,
     methods: Vec<PaymentMethod>,
 
     client_id: i64,
@@ -176,6 +178,7 @@ impl InvoiceCreatePage {
         let settings = db.get_settings().unwrap_or_default();
         let tax = db.get_tax_settings().ok().flatten();
         let methods = settings.payment_methods();
+        let default_currency = Some(settings.default_currency().trim().to_uppercase()).filter(|c| c.len() == 3).unwrap_or_else(|| "CAD".into());
 
         let mut loaded = true;
         let mut existing: Option<Invoice> = None;
@@ -326,6 +329,7 @@ impl InvoiceCreatePage {
             existing,
             clients,
             tax,
+            default_currency,
             methods,
             client_id: cid,
             issue_date: issue,
@@ -361,8 +365,10 @@ impl InvoiceCreatePage {
         self.edit_id.is_some()
     }
 
+    /// An invoice being edited keeps its own currency; a new one takes the
+    /// default currency from Settings.
     fn currency(&self) -> String {
-        self.tax.as_ref().map(|t| t.currency.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| "CAD".into())
+        self.existing.as_ref().map(|i| i.currency.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| self.default_currency.clone())
     }
 
     fn client(&self) -> Option<&Client> {
