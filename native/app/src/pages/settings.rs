@@ -33,6 +33,7 @@ use crate::{
     format,
     icons::Lucide,
     motion::{self, rise_in},
+    platform::COMPUTER,
     shell::{
         app::{navigate, Header, Page},
         route::Route,
@@ -469,7 +470,7 @@ impl SettingsPage {
                         toast_success("Disconnected. FeedHQ deleted its copy of your Billable data.", cx);
                     } else {
                         crate::components::toast::toast_for(
-                            "Disconnected on this Mac, but FeedHQ couldn’t be reached. Disconnect in FeedHQ’s settings too, so it deletes its copy.",
+                            format!("Disconnected on this {COMPUTER}, but FeedHQ couldn’t be reached. Disconnect in FeedHQ’s settings too, so it deletes its copy."),
                             crate::components::ToastIcon::None,
                             7000,
                             cx,
@@ -927,7 +928,7 @@ impl Render for SettingsPage {
             page = page.child(confirm_dialog(
                 "phone-disconnect",
                 "Disconnect your phone?",
-                "FeedHQ will stop getting updates from Billable and delete its copy. Your records on this Mac aren’t touched.",
+                format!("FeedHQ will stop getting updates from Billable and delete its copy. Your records on this {COMPUTER} aren’t touched."),
                 "Disconnect",
                 true,
                 move |_, cx| {
@@ -1090,25 +1091,25 @@ impl SettingsPage {
             list
         };
 
-        Some(section(t, "Billable on your phone", Some("Use Billable from FeedHQ on your iPhone. Your Mac keeps the real records."), vec![
+        Some(section(t, "Billable on your phone", Some(&format!("Use Billable from FeedHQ on your iPhone. Your {COMPUTER} keeps the real records.")), vec![
             srow(
                 "Connection",
                 Some(
                     if status.connected {
-                        "Changes on your phone reach this Mac within about 20 seconds while Billable is open, or as soon as your Mac wakes up."
+                        format!("Changes on your phone reach this {COMPUTER} within about 20 seconds while Billable is open, or as soon as your {COMPUTER} wakes up.")
                     } else {
-                        "In FeedHQ, open Settings → Billable and click Connect this Mac."
+                        format!("In FeedHQ, open Settings → Billable and connect this {COMPUTER}.")
                     }
                     .into(),
                 ),
                 connection,
             ),
-            srow("Open at login", Some("Billable has to be running to pick up changes from your phone. This starts it when your Mac starts.".into()), login),
+            srow("Open at login", Some(format!("Billable has to be running to pick up changes from your phone. This starts it when your {COMPUTER} starts.").into()), login),
             srow("Recent changes from your phone", None, activity),
         ]))
     }
 
-    /// Your Macs: Billable's data on every Mac signed in to the same FeedHQ
+    /// Your Macs: Billable's data on every Mac and PC signed in to the same FeedHQ
     /// account (services/datasync.rs), and which Mac texts.
     fn macs_section(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         use crate::services::{agents, datasync};
@@ -1125,7 +1126,7 @@ impl SettingsPage {
                 .child(text(s, 13.0, 500, t.fg).line_height(px(18.)).min_w_0())
         };
         let ago = |at: &Option<String>| at.as_deref().filter(|s| !s.is_empty()).map(|s| format::relative(s, Local::now()).to_lowercase());
-        let other = sync.other.clone().unwrap_or_else(|| "your other Mac".into());
+        let other = sync.other.clone().unwrap_or_else(|| datasync::OTHER_COMPUTER.into());
         let sync_el = match sync.state {
             datasync::State::Conflict => div()
                 .flex()
@@ -1133,14 +1134,14 @@ impl SettingsPage {
                 .gap(r(3.))
                 .child(line(
                     t.amber,
-                    if sync.first_time { format!("This Mac has its own Billable data, and so does {other}.") } else { format!("Changed on this Mac and on {other}.") },
+                    if sync.first_time { format!("This {COMPUTER} has its own Billable data, and so does {other}.") } else { format!("Changed on this {COMPUTER} and on {other}.") },
                 ))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap(r(2.))
-                        .child(Button::secondary("datasync-keep", "Keep this Mac\u{2019}s").on_click(cx.listener(|_, _, _, cx| {
+                        .child(Button::secondary("datasync-keep", SharedString::from(format!("Keep this {COMPUTER}\u{2019}s"))).on_click(cx.listener(|_, _, _, cx| {
                             datasync::choose(datasync::Choice::KeepThisMac);
                             cx.notify();
                         })))
@@ -1156,7 +1157,7 @@ impl SettingsPage {
                     datasync::State::Saving => (t.blue, "Saving\u{2026}".to_string()),
                     datasync::State::Bringing => (t.blue, "Bringing in changes\u{2026}".to_string()),
                     datasync::State::Checking | datasync::State::Off => (t.gray, "Checking\u{2026}".to_string()),
-                    datasync::State::Stopped => (t.gray, "Off on this Mac".to_string()),
+                    datasync::State::Stopped => (t.gray, format!("Off on this {COMPUTER}")),
                     datasync::State::Unavailable => (t.gray, "Not available on FeedHQ yet".to_string()),
                     datasync::State::Offline => (t.amber, sync.message.clone().unwrap_or_else(|| "Offline".into())),
                     datasync::State::Error | datasync::State::Conflict => (t.red, sync.message.clone().unwrap_or_else(|| "Couldn\u{2019}t sync".into())),
@@ -1194,7 +1195,7 @@ impl SettingsPage {
             ));
             let phone_here = roles.phone;
             let mut phone_row = div().id("mac-phone").flex().items_center().gap(r(2.)).child(checkbox(t, "mac-phone-box", phone_here, false)).child(text(
-                "Your phone\u{2019}s changes come to this Mac",
+                format!("Your phone\u{2019}s changes come to this {COMPUTER}"),
                 13.0,
                 500,
                 t.fg,
@@ -1222,7 +1223,7 @@ impl SettingsPage {
                         cx.notify();
                     }))
                     .child(checkbox(t, "mac-agents-box", agents_here, false))
-                    .child(text("This Mac runs agents", 13.0, 500, t.fg).line_height(px(18.)))),
+                    .child(text(format!("This {COMPUTER} runs agents"), 13.0, 500, t.fg).line_height(px(18.)))),
             ));
         }
         if let Some(texting) = agents::texting_status() {
@@ -1282,7 +1283,7 @@ impl SettingsPage {
             }
             rows.push(srow("Texting", None, el));
         }
-        Some(section(t, "Your Macs", None, rows))
+        Some(section(t, if COMPUTER == "Mac" { "Your Macs" } else { "Your computers" }, None, rows))
     }
 
     /// The Updates section: version, check now, install, release notes.

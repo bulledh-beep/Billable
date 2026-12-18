@@ -404,7 +404,7 @@ pub fn unpack(profiles: &Profiles, gzip: &[u8]) -> Result<Unpacked> {
     r.read_exact(&mut manifest)?;
     let manifest: Manifest = serde_json::from_slice(&manifest).map_err(|_| anyhow!("That Billable data copy is damaged."))?;
     if manifest.format != FORMAT {
-        bail!("That copy is from a newer Billable. Update Billable on this Mac first.");
+        bail!("That copy is from a newer Billable. Update Billable on this computer first.");
     }
     if manifest.profiles.is_empty() || manifest.profiles.iter().any(|p| !is_profile_id(&p.id)) {
         bail!("That Billable data copy is damaged.");
@@ -489,7 +489,7 @@ pub fn apply(profiles: &Profiles, unpacked: Unpacked, stamp: &str) -> Result<App
             let conn = Connection::open(&target)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
             let quoted = file.to_string_lossy().replace('\'', "''");
-            conn.execute_batch(&format!("VACUUM INTO '{quoted}'")).with_context(|| "Couldn't back up this Mac's data first, so nothing was replaced.")?;
+            conn.execute_batch(&format!("VACUUM INTO '{quoted}'")).with_context(|| "Couldn't back up this computer's data first, so nothing was replaced.")?;
             applied.backups.push(file.clone());
             Some(file)
         } else {
@@ -519,13 +519,34 @@ pub fn apply(profiles: &Profiles, unpacked: Unpacked, stamp: &str) -> Result<App
         for ext in ["-wal", "-shm"] {
             let _ = fs::remove_file(format!("{}{ext}", target.display()));
         }
-        fs::rename(&staged, target)?;
+        replace_file(&staged, target)?;
         let _ = fs::remove_file(incoming);
         prune_backups(&profiles.profile_dir(id));
     }
     // 4. The profile list.
     profiles.replace_profiles(unpacked.profiles)?;
     Ok(applied)
+}
+
+/// Move `from` over `to`. Windows refuses while anything else has `to`
+/// open, and its virus scanner or search indexer can hold a just-closed
+/// database for a moment, so it tries again for a few seconds before
+/// giving up. (A Mac replaces the file straight away.)
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if cfg!(windows) && tries < 30 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(from);
+                return Err(e).with_context(|| format!("replacing {}", to.display()));
+            }
+        }
+    }
 }
 
 fn table_exists(conn: &Connection, schema: &str, table: &str) -> bool {
