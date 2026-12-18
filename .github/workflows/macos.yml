@@ -335,6 +335,20 @@ jobs:
           if (-not (Test-Path "$env:BILLABLE_USER_DATA\profiles.json")) { Get-ChildItem -Recurse $env:BILLABLE_USER_DATA; throw "Billable didn't set up its data folder" }
           Write-Output "Billable is running (pid $($p.Id)); its data folder:"
           Get-ChildItem -Recurse $env:BILLABLE_USER_DATA | Select-Object -First 20 FullName
+
+          # A billable:// link (as from the browser after a sign-in) goes to
+          # the copy that's running, even when instance.txt was left stale:
+          # no second copy may stay open.
+          'garbage' | Set-Content "$env:BILLABLE_USER_DATA\instance.txt"
+          Start-Process -FilePath $exe -ArgumentList 'billable://switch?to=content'
+          Start-Sleep -Seconds 8
+          $copies = @(Get-Process billable -ErrorAction SilentlyContinue)
+          Write-Output "Copies after a link: $($copies.Count); instance.txt: $(Get-Content "$env:BILLABLE_USER_DATA\instance.txt")"
+          if ($copies.Count -ne 1) { throw "a billable:// link opened a second copy instead of going to the running one" }
+          Start-Process -FilePath $exe -ArgumentList 'billable://switch?to=billable'
+          Start-Sleep -Seconds 4
+          $copies = @(Get-Process billable -ErrorAction SilentlyContinue)
+          if ($copies.Count -ne 1) { throw "a second billable:// link opened a second copy" }
           Stop-Process -Id $p.Id -Force
           Start-Sleep -Seconds 2
 
