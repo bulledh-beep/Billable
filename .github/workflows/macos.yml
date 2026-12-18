@@ -336,10 +336,56 @@ jobs:
           Write-Output "Billable is running (pid $($p.Id)); its data folder:"
           Get-ChildItem -Recurse $env:BILLABLE_USER_DATA | Select-Object -First 20 FullName
           Stop-Process -Id $p.Id -Force
+          Start-Sleep -Seconds 2
+
+          # Open on the Content tab, as after quitting there: FeedHQ's view
+          # must be made without a crash, and show on top of Billable.
+          '{ "suite_app": "content" }' | Set-Content "$env:BILLABLE_USER_DATA\ui-prefs.json"
+          $p = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 40
+          if ($p.HasExited) { throw "Billable quit on the Content tab (exit code $($p.ExitCode))" }
+          if (-not (Test-Path "$env:BILLABLE_USER_DATA\FeedHQ WebView")) { throw "FeedHQ's view was never made" }
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Win {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+          }
+          "@
+          $p.Refresh()
+          $h = $p.MainWindowHandle
+          [Win]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep -Seconds 2
+          $r = New-Object Win+RECT
+          [Win]::GetWindowRect($h, [ref]$r) | Out-Null
+          $w = $r.R - $r.L; $hgt = $r.B - $r.T
+          $bmp = New-Object System.Drawing.Bitmap $w, $hgt
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+          $bmp.Save("$env:RUNNER_TEMP\content-tab.png")
+          # Below the title and suite bars: a blank Billable is one colour,
+          # a page from FeedHQ is many.
+          $colours = @{}
+          for ($y = [int]($hgt * 0.3); $y -lt $hgt - 10; $y += 4) {
+            for ($x = 10; $x -lt $w - 10; $x += 4) { $colours[$bmp.GetPixel($x, $y).ToArgb()] = 1 }
+          }
+          Write-Output "Content tab: window $w x $hgt, $($colours.Count) colours below the bars"
+          if ($colours.Count -lt 12) { throw "the Content tab is blank: FeedHQ's view doesn't show" }
+          Stop-Process -Id $p.Id -Force
           $uninstall = "$env:LOCALAPPDATA\Programs\Billable\unins000.exe"
           Start-Process -FilePath $uninstall -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           Start-Sleep -Seconds 3
           if (Test-Path $exe) { throw "the uninstaller left billable.exe behind" }
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: Windows-content-tab
+          path: ${{ runner.temp }}/content-tab.png
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v7
         with:
