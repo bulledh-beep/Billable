@@ -186,6 +186,57 @@ thread_local! {
     static LOADED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The first page has been asked for (after the cookies are ready).
     static STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Windows: the view's making, waiting for the app to be free (below).
+    #[cfg(windows)]
+    static PENDING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Windows: what went wrong making the view, for the placeholder.
+    #[cfg(windows)]
+    static BUILD_FAILED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Windows: the view is being made (from the call to its end, as wry's
+    /// own message loop can draw Billable meanwhile).
+    #[cfg(windows)]
+    static MAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Windows: Billable is showing FeedHQ (the view is made later, so it
+    /// needs to know whether to show when it's ready).
+    #[cfg(windows)]
+    static SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Windows: make the view outside GPUI's own work. WebView2 is made
+/// asynchronously and wry waits for it by running a message loop of its
+/// own; inside a render that loop runs GPUI's queued tasks while the app is
+/// already borrowed, and Billable panics. A thread timer fires from GPUI's
+/// main loop between messages, when nothing is borrowed.
+#[cfg(windows)]
+mod deferred {
+    use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::{KillTimer, SetTimer}};
+
+    /// The window to put the view in, by its handle.
+    pub struct Parent(pub RawWindowHandle);
+
+    impl HasWindowHandle for Parent {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            // The main window outlives the view's making: it's made on the
+            // next pass of the main loop.
+            Ok(unsafe { WindowHandle::borrow_raw(self.0) })
+        }
+    }
+
+    unsafe extern "system" fn fire(_: HWND, _: u32, id: usize, _: u32) {
+        unsafe { KillTimer(std::ptr::null_mut(), id) };
+        if let Some(make) = super::PENDING.with(|p| p.borrow_mut().take()) {
+            make();
+        }
+        super::MAKING.with(|m| m.set(false));
+    }
+
+    /// Run `make` on the next pass of the main loop.
+    pub fn soon(make: Box<dyn FnOnce()>) {
+        super::MAKING.with(|m| m.set(true));
+        super::PENDING.with(|p| *p.borrow_mut() = Some(make));
+        unsafe { SetTimer(std::ptr::null_mut(), 0, 0, Some(fire)) };
+    }
 }
 
 /// Take `billable://` links the page tried to open (connect links are only
@@ -227,6 +278,8 @@ pub fn web_object() -> Option<glide::native::Object> {
 
 /// Hide the native view while Billable is showing.
 pub fn hide() {
+    #[cfg(windows)]
+    SHOWN.with(|s| s.set(false));
     VIEW.with(|v| {
         if let Some(view) = v.borrow().as_ref() {
             let _ = view.set_visible(false);
@@ -268,6 +321,17 @@ impl ContentHq {
             position: LogicalPosition::new(0.0, 48.0).into(),
             size: LogicalSize::new(f32::from(size.width) as f64, (f32::from(size.height) - 48.0).max(0.0) as f64).into(),
         };
+        #[cfg(windows)]
+        {
+            SHOWN.with(|s| s.set(true));
+            if let Some(e) = BUILD_FAILED.with(|f| f.borrow_mut().take()) {
+                self.failed = Some(e);
+            }
+            // Being made: draw again once it's there.
+            if MAKING.with(|m| m.get()) {
+                return;
+            }
+        }
         if VIEW.with(|v| v.borrow().is_some()) {
             VIEW.with(|v| {
                 if let Some(view) = v.borrow().as_ref() {
@@ -336,6 +400,44 @@ impl ContentHq {
                 }
                 NewWindowResponse::Deny
             });
+        #[cfg(windows)]
+        {
+            use wry::raw_window_handle::HasWindowHandle;
+            let parent = match window.window_handle() {
+                Ok(h) => deferred::Parent(h.as_raw()),
+                Err(e) => {
+                    self.failed = Some(e.to_string());
+                    return;
+                }
+            };
+            if self.failed.is_some() {
+                // Tried and failed: once is enough until Billable restarts.
+                return;
+            }
+            deferred::soon(Box::new(move || match builder.build_as_child(&parent) {
+                Ok(view) => {
+                    if !SHOWN.with(|s| s.get()) {
+                        let _ = view.set_visible(false);
+                    }
+                    VIEW.with(|v| *v.borrow_mut() = Some(std::mem::ManuallyDrop::new(Rc::new(view))));
+                    // The start script marks the window as Billable's.
+                    open_first_page(&home);
+                }
+                Err(e) => BUILD_FAILED.with(|f| *f.borrow_mut() = Some(e.to_string())),
+            }));
+            // Draw again once the view is made, to size it and show it.
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                    if !MAKING.with(|m| m.get()) {
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
         match builder.build_as_child(&*window) {
             Ok(view) => {
                 #[cfg(target_os = "macos")]
