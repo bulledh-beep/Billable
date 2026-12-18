@@ -596,11 +596,13 @@ struct AppInfo<'a> {
     device_name: &'a str,
     /// This Mac's own id, so FeedHQ tells Macs apart (more than one Mac per account).
     device_id: &'a str,
+    /// "macos" or "windows", so FeedHQ can call a PC a PC.
+    platform: &'a str,
 }
 
 fn sync_body(c: &Conn, p: &Prepared, device_name: &str) -> String {
     let device_id = crate::services::datasync::device_id();
-    let app = AppInfo { version: env!("CARGO_PKG_VERSION"), profile_id: &c.profile_id, profile_name: &p.profile_name, device_name, device_id: &device_id };
+    let app = AppInfo { version: env!("CARGO_PKG_VERSION"), profile_id: &c.profile_id, profile_name: &p.profile_name, device_name, device_id: &device_id, platform: std::env::consts::OS };
     let roles = if p.roles.is_empty() { String::new() } else { format!(",\"roles\":{}", Value::Object(p.roles.clone())) };
     format!(
         "{{\"schemaVersion\":1,\"app\":{},\"snapshot\":{},\"acks\":{}{roles}}}",

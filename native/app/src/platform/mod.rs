@@ -23,6 +23,13 @@ use gpui::{App, AnyWindowHandle, Window};
 
 use crate::{store, timer};
 
+/// What Billable calls the computer it's on, in words the person reads
+/// ("this Mac", "this PC"): data sync and the phone treat both the same.
+#[cfg(target_os = "macos")]
+pub const COMPUTER: &str = "Mac";
+#[cfg(not(target_os = "macos"))]
+pub const COMPUTER: &str = "PC";
+
 thread_local! {
     static PENDING_SIGNIN: RefCell<Option<String>> = const { RefCell::new(None) };
     static PENDING_CONNECT: RefCell<Option<String>> = const { RefCell::new(None) };
