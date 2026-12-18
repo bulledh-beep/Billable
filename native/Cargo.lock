@@ -694,7 +694,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "billable"
-version = "2.12.0"
+version = "2.12.1"
 dependencies = [
  "allsorts",
  "anyhow",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "billable-agents"
-version = "2.12.0"
+version = "2.12.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "billable-core"
-version = "2.12.0"
+version = "2.12.1"
 dependencies = [
  "anyhow",
  "chrono",
