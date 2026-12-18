@@ -85,7 +85,7 @@ impl Db {
             ("business_address", ""),
             ("business_logo", ""),
             ("tax_id", ""),
-            ("default_currency", "USD"),
+            ("default_currency", "CAD"),
             ("default_rate", "100"),
             ("invoice_prefix", "INV-"),
             ("invoice_next_number", "1001"),
@@ -96,6 +96,12 @@ impl Db {
         ];
         for (k, v) in defaults {
             self.run("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", params![k, v])?;
+        }
+        // Earlier versions seeded USD. Move those to CAD once; after that a
+        // currency picked in Settings sticks.
+        if self.row("SELECT value FROM settings WHERE key = 'default_currency_cad_v1'", [])?.is_none() {
+            self.run("UPDATE settings SET value = 'CAD' WHERE key = 'default_currency' AND value = 'USD'", [])?;
+            self.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('default_currency_cad_v1', '1')", [])?;
         }
         Ok(())
     }
@@ -407,7 +413,7 @@ const CREATE_TABLES: &str = r#"
       email TEXT DEFAULT '',
       address TEXT DEFAULT '',
       default_rate REAL DEFAULT 0,
-      currency TEXT DEFAULT 'USD',
+      currency TEXT DEFAULT 'CAD',
       created_at TEXT DEFAULT (datetime('now'))
     );
 

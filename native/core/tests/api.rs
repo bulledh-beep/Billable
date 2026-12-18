@@ -200,3 +200,29 @@ fn data_folder_honours_the_env_hook() {
         assert!(user_data_dir().ends_with("Library/Application Support/Billable"));
     }
 }
+
+#[test]
+fn default_currency_is_cad_and_a_choice_sticks() {
+    let dir = temp_dir("currency");
+    let path = dir.join("billable.db");
+    let db = Db::open(&path, Clock::system()).unwrap();
+    assert_eq!(db.get_settings().unwrap().default_currency(), "CAD");
+    drop(db);
+
+    // A database from before, still on the old USD seed, moves to CAD once.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("UPDATE settings SET value = 'USD' WHERE key = 'default_currency'", []).unwrap();
+        conn.execute("DELETE FROM settings WHERE key = 'default_currency_cad_v1'", []).unwrap();
+    }
+    let db = Db::open(&path, Clock::system()).unwrap();
+    assert_eq!(db.get_settings().unwrap().default_currency(), "CAD");
+
+    // Picking USD in Settings then stays USD after a restart.
+    db.update_settings(&[("default_currency", "USD")]).unwrap();
+    drop(db);
+    let db = Db::open(&path, Clock::system()).unwrap();
+    assert_eq!(db.get_settings().unwrap().default_currency(), "USD");
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
