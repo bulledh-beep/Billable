@@ -301,7 +301,41 @@ fn ground_image(to: SuiteApp, x: f32, y: f32, w: f32, h: f32, t: &Theme, cx: &mu
     image
 }
 
+/// Windows: the switch between the apps is drawn without the native glide
+/// (the web view is shown and hidden in place).
+#[cfg(not(target_os = "macos"))]
+pub mod native {
+    use gpui::Window;
+
+    use super::SuiteApp;
+
+    pub type Object = ();
+
+    pub struct Native;
+
+    pub fn system_reduces_motion() -> bool {
+        true
+    }
+
+    pub fn hold_back(_web: &Object) {}
+
+    pub fn show(_web: &Object) {}
+
+    impl Native {
+        pub fn start(_window: &Window, _web: Option<Object>, _to: SuiteApp, _x: f32, _y: f32, _web_leaves: bool) -> Option<Native> {
+            None
+        }
+
+        pub fn describe(&self, _t: f32, _web_leaves: bool) -> String {
+            String::new()
+        }
+
+        pub fn finish(self) {}
+    }
+}
+
 /// The parts Core Animation moves: FeedHQ's web view and the glow.
+#[cfg(target_os = "macos")]
 pub mod native {
     use std::ffi::c_void;
 

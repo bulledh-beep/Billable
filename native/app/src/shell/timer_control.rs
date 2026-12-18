@@ -120,7 +120,7 @@ impl Render for TimerControl {
                         .filled()
                         .icon_size(9.75)
                         .text_color(t.accent_text)
-                        .tooltip("Resume (⌘⇧P)")
+                        .tooltip(if cfg!(target_os = "macos") { "Resume (⌘⇧P)" } else { "Resume (Ctrl+Shift+P)" })
                         .on_click(|_, _, cx| timer::resume(cx)),
                 )
             } else {
@@ -129,7 +129,7 @@ impl Render for TimerControl {
                         .small()
                         .filled()
                         .icon_size(9.75)
-                        .tooltip("Pause (⌘⇧P)")
+                        .tooltip(if cfg!(target_os = "macos") { "Pause (⌘⇧P)" } else { "Pause (Ctrl+Shift+P)" })
                         .on_click(|_, _, cx| timer::pause(cx)),
                 )
             };
@@ -140,7 +140,7 @@ impl Render for TimerControl {
                         .filled()
                         .icon_size(11.0)
                         .hover_text(t.red)
-                        .tooltip("Stop (⌘⇧S)")
+                        .tooltip(if cfg!(target_os = "macos") { "Stop (⌘⇧S)" } else { "Stop (Ctrl+Shift+S)" })
                         .on_click(|_, _, cx| timer::stop(cx)),
                 )
                 .into_any_element();

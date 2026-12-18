@@ -31,10 +31,31 @@ fn python_available() -> bool {
     std::process::Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
+/// Where a fake CLI is: the script itself, or on Windows (which can't run
+/// a script by its `#!` line) an npm-style `.cmd` beside it that runs it
+/// with Python.
+fn fake_path(dir: &Path, name: &str) -> PathBuf {
+    if cfg!(windows) {
+        dir.join(format!("{name}.cmd"))
+    } else {
+        dir.join(name)
+    }
+}
+
 fn install_fake(dir: &Path, name: &str) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes").join(format!("{name}.py"));
     let dst = dir.join(name);
     std::fs::copy(&src, &dst).unwrap();
+    if cfg!(windows) {
+        let cmd = fake_path(dir, name);
+        // The shape npm's cmd-shim writes (as for claude.cmd), with Python
+        // in place of Node, so the engine runs it the way it runs npm's.
+        let shim = format!(
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=python3\"\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\{name}\" %*\r\n"
+        );
+        std::fs::write(&cmd, shim).unwrap();
+        return cmd;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -72,8 +93,8 @@ fn fake_feedhq() -> String {
 
 fn start(dir: &Path, origin: &str, secrets: Arc<dyn SecretStore>) -> (Engine, Receiver<String>) {
     let mut cfg = EngineConfig::new(dir.join("agents.db"), dir.join("work"), origin, secrets);
-    cfg.claude_bin = Some(dir.join("claude"));
-    cfg.codex_bin = Some(dir.join("codex"));
+    cfg.claude_bin = Some(fake_path(&dir, "claude"));
+    cfg.codex_bin = Some(fake_path(&dir, "codex"));
     cfg.login_shell = false;
     cfg.device_name = Some("Test Mac".into());
     Engine::new(cfg).unwrap()
@@ -534,7 +555,10 @@ fn folders_and_bulk_delete() {
     h.ok("turn.send", json!({"threadId": cl, "text": "hello"}));
     assert_eq!(h.finished(mark, &cl)["status"], "done");
     let cwds: Vec<String> = h.log("claude").into_iter().filter(|l| l["kind"] == "cwd").map(|l| l["value"].as_str().unwrap().to_string()).collect();
-    assert_eq!(cwds, vec![std::fs::canonicalize(&site).unwrap().to_string_lossy().to_string()]);
+    // The same folder, however each side spells it (macOS's /private, or
+    // Windows' short names and \\?\ prefix).
+    assert_eq!(cwds.len(), 1);
+    assert_eq!(std::fs::canonicalize(&cwds[0]).unwrap(), std::fs::canonicalize(&site).unwrap());
     let cx = id_of(&h.ok("thread.create", json!({"agent": "codex", "model": "gpt-6.1-sol", "cwd": site_s})));
     let mark = h.events.len();
     h.ok("turn.send", json!({"threadId": cx, "text": "hello"}));
@@ -661,8 +685,8 @@ fn orchestrator_runs_workers() {
     assert_eq!(with_billable.len(), 1);
     assert_eq!(launches.iter().filter(|a| prompt(a).contains("You are a job")).count(), 5);
     assert!(launches.iter().all(|a| a.windows(2).any(|w| w == ["--allowedTools", "mcp__billable"])));
-    let canon = std::fs::canonicalize(&site).unwrap().to_string_lossy().to_string();
-    assert!(h.log("claude").iter().filter(|l| l["kind"] == "cwd").all(|l| l["value"] == json!(canon)));
+    let canon = std::fs::canonicalize(&site).unwrap();
+    assert!(h.log("claude").iter().filter(|l| l["kind"] == "cwd").all(|l| std::fs::canonicalize(l["value"].as_str().unwrap()).unwrap() == canon));
 
     // Nothing starts outside a turn the person sent
     let cfg: Value = serde_json::from_str(&with_billable[0][with_billable[0].iter().position(|x| x == "--mcp-config").unwrap() + 1]).unwrap();

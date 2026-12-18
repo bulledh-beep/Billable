@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use anyhow::{anyhow, bail, Result};
@@ -62,10 +63,15 @@ pub struct ProfilesFile {
 }
 
 /// Billable's data folder: `$BILLABLE_USER_DATA` if set (the dev/test hook
-/// the Electron app also honours), else `~/Library/Application Support/Billable`.
+/// the Electron app also honours), else `~/Library/Application Support/Billable`
+/// (on Windows, `%APPDATA%\Billable`).
 pub fn user_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("BILLABLE_USER_DATA").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|d| !d.is_empty()) {
+        return PathBuf::from(appdata).join("Billable");
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
     home.join("Library").join("Application Support").join("Billable")
@@ -373,7 +379,31 @@ fn generate_profile_id(name: &str, existing: &[&str]) -> String {
     id
 }
 
+/// Windows: decode, scale to ≤ 256 px on the long edge, and encode as PNG
+/// with the `image` crate (no `sips` there).
+#[cfg(not(target_os = "macos"))]
+fn avatar_png(source: &Path) -> Result<Vec<u8>> {
+    let unreadable = || anyhow!("Could not read image — unsupported format or corrupt file");
+    let img = image::ImageReader::open(source).map_err(|_| unreadable())?.with_guessed_format().map_err(|_| unreadable())?.decode().map_err(|_| unreadable())?;
+    let (w, h) = (img.width() as f64, img.height() as f64);
+    if w <= 0.0 || h <= 0.0 {
+        return Err(unreadable());
+    }
+    let longest = w.max(h);
+    let img = if longest > AVATAR_MAX_DIMENSION {
+        let ratio = AVATAR_MAX_DIMENSION / longest;
+        let (nw, nh) = (js_round(w * ratio).max(1.0) as u32, js_round(h * ratio).max(1.0) as u32);
+        img.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).map_err(|_| unreadable())?;
+    Ok(out.into_inner())
+}
+
 /// Decode, scale to ≤ 256 px on the long edge, and encode as PNG with `sips`.
+#[cfg(target_os = "macos")]
 fn avatar_png(source: &Path) -> Result<Vec<u8>> {
     let unreadable = || anyhow!("Could not read image — unsupported format or corrupt file");
     let out = Command::new("/usr/bin/sips")

@@ -16,15 +16,26 @@ use serde_json::{json, Value};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-fn install_fake(dir: &Path, name: &str) {
+fn install_fake(dir: &Path, name: &str) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes").join(format!("{name}.py"));
     let dst = dir.join(name);
     std::fs::copy(&src, &dst).unwrap();
+    if cfg!(windows) {
+        // An npm-style cmd-shim (as for claude.cmd), with Python in place of
+        // Node, so the engine runs it the way it runs npm's.
+        let cmd = dir.join(format!("{name}.cmd"));
+        let shim = format!(
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=python3\"\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\{name}\" %*\r\n"
+        );
+        std::fs::write(&cmd, shim).unwrap();
+        return cmd;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    dst
 }
 
 struct H {
@@ -78,13 +89,13 @@ fn a_change_goes_on_in_the_chat_that_made_it() {
     let dir: PathBuf = std::env::temp_dir().join(format!("billable-make-continue-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    install_fake(&dir, "claude");
-    install_fake(&dir, "codex");
+    let claude = install_fake(&dir, "claude");
+    let codex = install_fake(&dir, "codex");
     // This test binary has this one test, so nothing else reads HOME meanwhile.
     std::env::set_var("HOME", &dir);
     let mut cfg = EngineConfig::new(dir.join("agents.db"), dir.join("work"), "http://127.0.0.1:9", Arc::new(MemorySecrets::default()));
-    cfg.claude_bin = Some(dir.join("claude"));
-    cfg.codex_bin = Some(dir.join("codex"));
+    cfg.claude_bin = Some(claude);
+    cfg.codex_bin = Some(codex);
     cfg.login_shell = false;
     let (engine, rx) = Engine::new(cfg).unwrap();
     let mut h = H { engine, rx, next: 0 };

@@ -38,28 +38,42 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("cmd-alt-h", HideOthers, None),
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-n", NewClient, None),
-        KeyBinding::new("cmd-shift-n", NewProject, None),
-        KeyBinding::new("cmd-t", NewTimeEntry, None),
-        KeyBinding::new("cmd-shift-i", NewInvoice, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-shift-p", TogglePauseTimer, None),
-        KeyBinding::new("cmd-shift-s", StopTimer, None),
-        KeyBinding::new("cmd-1", GoDashboard, None),
-        KeyBinding::new("cmd-2", GoClients, None),
-        KeyBinding::new("cmd-3", GoProjects, None),
-        KeyBinding::new("cmd-4", GoTime, None),
-        KeyBinding::new("cmd-5", GoBilling, None),
-        KeyBinding::new("cmd-6", GoReports, None),
-        KeyBinding::new("cmd-7", GoContent, None),
-        KeyBinding::new("cmd-ctrl-f", ToggleFullScreen, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-    ]);
+    // ⌘ on the Mac is Ctrl on Windows; Windows has no Hide, and full screen
+    // is F11 there.
+    macro_rules! k {
+        ($rest:literal) => {
+            if cfg!(target_os = "macos") { concat!("cmd-", $rest) } else { concat!("ctrl-", $rest) }
+        };
+    }
+    let mut keys = vec![
+        KeyBinding::new(k!(","), OpenSettings, None),
+        KeyBinding::new(k!("q"), Quit, None),
+        KeyBinding::new(k!("n"), NewClient, None),
+        KeyBinding::new(k!("shift-n"), NewProject, None),
+        KeyBinding::new(k!("t"), NewTimeEntry, None),
+        KeyBinding::new(k!("shift-i"), NewInvoice, None),
+        KeyBinding::new(k!("w"), CloseWindow, None),
+        KeyBinding::new(k!("shift-p"), TogglePauseTimer, None),
+        KeyBinding::new(k!("shift-s"), StopTimer, None),
+        KeyBinding::new(k!("1"), GoDashboard, None),
+        KeyBinding::new(k!("2"), GoClients, None),
+        KeyBinding::new(k!("3"), GoProjects, None),
+        KeyBinding::new(k!("4"), GoTime, None),
+        KeyBinding::new(k!("5"), GoBilling, None),
+        KeyBinding::new(k!("6"), GoReports, None),
+        KeyBinding::new(k!("7"), GoContent, None),
+        KeyBinding::new(k!("m"), Minimize, None),
+    ];
+    if cfg!(target_os = "macos") {
+        keys.extend([
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-alt-h", HideOthers, None),
+            KeyBinding::new("cmd-ctrl-f", ToggleFullScreen, None),
+        ]);
+    } else {
+        keys.push(KeyBinding::new("f11", ToggleFullScreen, None));
+    }
+    cx.bind_keys(keys);
 
     let go = |path: &'static str| move |cx: &mut App| with_main_window(cx, move |w, cx| navigate_path(path, w, cx));
     cx.on_action(|_: &About, cx| super::about_panel(cx));

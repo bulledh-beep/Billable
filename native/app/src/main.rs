@@ -1,4 +1,7 @@
-//! Billable for macOS, native.
+//! Billable for macOS and Windows, native.
+
+// A Windows release opens no console window beside the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod art;
 mod assets;
@@ -25,13 +28,23 @@ use gpui_component::Root;
 /// index.css sets `-webkit-font-smoothing: antialiased` on the body, which
 /// turns off macOS's stroke thickening. GPUI thickens glyphs unless the app's
 /// own AppleFontSmoothing preference is 0, so set it for Billable only.
+#[cfg(target_os = "macos")]
 fn match_css_font_smoothing() {
     use objc2_foundation::{NSString, NSUserDefaults};
     let defaults = NSUserDefaults::standardUserDefaults();
     defaults.setInteger_forKey(0, &NSString::from_str("AppleFontSmoothing"));
 }
 
+#[cfg(not(target_os = "macos"))]
+fn match_css_font_smoothing() {}
+
 fn main() {
+    // Windows: a `billable://` link opens a second copy of the program; it
+    // hands the link to the one already running and quits.
+    #[cfg(windows)]
+    if platform::windows::forward_to_running() {
+        return;
+    }
     match_css_font_smoothing();
     let app = gpui_platform::application().with_assets(assets::Assets);
     app.on_reopen(platform::show_main_window);
@@ -62,6 +75,8 @@ fn main() {
         }
 
         platform::init(cx);
+        #[cfg(windows)]
+        platform::windows::listen_for_links(cx);
         services::phone::start(cx);
         services::agents::start(cx);
         services::datasync::start(cx);
@@ -79,9 +94,11 @@ pub fn open_main_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // The Mac draws Billable under a see-through title bar with the traffic
+        // lights inset; Windows keeps its own title bar and buttons.
         titlebar: Some(TitlebarOptions {
             title: Some("Billable".into()),
-            appears_transparent: true,
+            appears_transparent: cfg!(target_os = "macos"),
             traffic_light_position: Some(point(px(16.), px(18.))),
         }),
         window_min_size: Some(size(px(960.), px(600.))),

@@ -15,8 +15,19 @@ use gpui::App;
 use super::{show_main_window, with_main_window};
 use crate::{format::money, shell::navigate_path, store, timer};
 
+#[cfg(target_os = "macos")]
 const IDLE: &[u8] = include_bytes!("../../../../resources/trayIconTemplate@2x.png");
+#[cfg(target_os = "macos")]
 const ACTIVE: &[u8] = include_bytes!("../../../../resources/trayIconActiveTemplate@2x.png");
+/// Windows: the taskbar's notification area shows the app's own icon in
+/// colour (a black template would vanish on a dark taskbar), and the
+/// running time goes in its tooltip, as Windows has no title beside it.
+#[cfg(not(target_os = "macos"))]
+const IDLE: &[u8] = include_bytes!("../../../../resources/icon.iconset/icon_32x32@2x.png");
+#[cfg(not(target_os = "macos"))]
+const ACTIVE: &[u8] = IDLE;
+/// Template icons (drawn in the menu bar's own colour) on the Mac only.
+const TEMPLATE: bool = cfg!(target_os = "macos");
 
 thread_local! {
     static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
@@ -32,7 +43,7 @@ fn icon(png: &[u8]) -> Option<Icon> {
 pub fn init(cx: &mut App) {
     let tray = TrayIconBuilder::new()
         .with_icon(icon(IDLE).expect("tray icon"))
-        .with_icon_as_template(true)
+        .with_icon_as_template(TEMPLATE)
         .with_tooltip("Billable")
         .with_menu(Box::new(build_menu(cx)))
         .build();
@@ -153,16 +164,26 @@ pub fn refresh(cx: &App) {
         match running {
             Some(secs) => {
                 tray.set_title(Some(title(secs)));
+                if !TEMPLATE {
+                    let _ = tray.set_tooltip(Some(format!("Billable · {}", title(secs))));
+                }
                 let pulse = PULSE.with(|p| {
                     let v = !*p.borrow();
                     *p.borrow_mut() = v;
                     v
                 });
-                let _ = tray.set_icon_with_as_template(icon(if pulse { ACTIVE } else { IDLE }), true);
+                if TEMPLATE {
+                    let _ = tray.set_icon_with_as_template(icon(if pulse { ACTIVE } else { IDLE }), TEMPLATE);
+                }
             }
             None => {
                 tray.set_title(None::<String>);
-                let _ = tray.set_icon_with_as_template(icon(IDLE), true);
+                if !TEMPLATE {
+                    let _ = tray.set_tooltip(Some("Billable"));
+                }
+                if TEMPLATE {
+                    let _ = tray.set_icon_with_as_template(icon(IDLE), TEMPLATE);
+                }
             }
         }
         tray.set_menu(Some(Box::new(menu)));

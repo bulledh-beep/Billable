@@ -78,7 +78,9 @@ impl Git {
         dirs.extend(process::candidate_dirs());
         let tools = ["/Library/Developer/CommandLineTools/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git"];
         let stub_ok = !cfg!(target_os = "macos") || tools.iter().any(|t| Path::new(t).exists());
-        dirs.into_iter().map(|d| d.join("git")).find(|p| p.is_file() && (stub_ok || p != Path::new("/usr/bin/git"))).map(|bin| Git { bin })
+        // git.exe on Windows (Git for Windows puts its cmd folder on PATH).
+        let name = if cfg!(windows) { "git.exe" } else { "git" };
+        dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file() && (stub_ok || p != Path::new("/usr/bin/git"))).map(|bin| Git { bin })
     }
 
     pub fn at(bin: PathBuf) -> Git {
@@ -308,7 +310,9 @@ fn hex(bytes: &[u8]) -> String {
 /// `root/path`, refusing anything that climbs out of `root`.
 pub fn safe_join(root: &Path, path: &str) -> Result<PathBuf, String> {
     let p = Path::new(path);
-    if p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    // Also anything rooted ("/etc/passwd" or "C:..." on Windows, where those
+    // aren't "absolute" but still replace the folder when joined).
+    if p.is_absolute() || p.has_root() || p.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))) {
         return Err(format!("{path} isn't inside this folder."));
     }
     Ok(root.join(p))

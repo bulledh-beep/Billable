@@ -15,7 +15,7 @@ use std::{
 };
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+    crate::util::home_dir()
 }
 
 /// Install folders worth trying, in order (after PATH).
@@ -32,8 +32,28 @@ pub fn candidate_dirs() -> Vec<PathBuf> {
             dirs.extend(versions.into_iter().map(|v| v.join("bin")));
         }
     }
+    #[cfg(not(windows))]
     for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
         dirs.push(PathBuf::from(d));
+    }
+    // Windows: npm's global folder, and Node, Git and the WinGet links.
+    #[cfg(windows)]
+    {
+        if let Some(a) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(a).join("npm"));
+        }
+        if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+            let l = PathBuf::from(l);
+            dirs.push(l.join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(l.join("Programs").join("nodejs"));
+        }
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(p) = std::env::var_os(var) {
+                let p = PathBuf::from(p);
+                dirs.push(p.join("nodejs"));
+                dirs.push(p.join("Git").join("cmd"));
+            }
+        }
     }
     dirs
 }
@@ -49,6 +69,10 @@ static SHELL_PATH: Mutex<Option<Option<String>>> = Mutex::new(None);
 
 /// The PATH of the user's login shell (`$SHELL -lic`), asked once.
 fn login_shell_path() -> Option<String> {
+    // Windows programs get the user's PATH from the registry already.
+    if cfg!(windows) {
+        return None;
+    }
     let mut cached = SHELL_PATH.lock().ok()?;
     if let Some(v) = cached.as_ref() {
         return v.clone();
@@ -65,9 +89,25 @@ fn login_shell_path() -> Option<String> {
     found
 }
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
+}
+
+/// The file names a program can have here: `claude`, and on Windows also
+/// `claude.exe` and npm's `claude.cmd`.
+fn program_names(name: &str) -> Vec<String> {
+    if cfg!(windows) && Path::new(name).extension().is_none() {
+        ["exe", "cmd", "bat"].iter().map(|e| format!("{name}.{e}")).collect()
+    } else {
+        vec![name.to_string()]
+    }
 }
 
 /// Where a program is: PATH, the install folders, then the login shell's
@@ -75,7 +115,8 @@ fn is_executable(p: &Path) -> bool {
 pub fn find_binary(name: &str, login_shell: bool) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     dirs.extend(candidate_dirs());
-    if let Some(found) = dirs.iter().map(|d| d.join(name)).find(|p| is_executable(p)) {
+    let names = program_names(name);
+    if let Some(found) = dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| is_executable(p)) {
         return Some(found);
     }
     if login_shell {
@@ -144,9 +185,64 @@ fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
 /// as it is, apart from a widened PATH: no token or API key is added (one
 /// the person already has in their environment stays theirs).
 pub fn agent_command(binary: &Path, cwd: &Path) -> Command {
-    let mut cmd = Command::new(binary);
+    let mut cmd = match npm_shim_target(binary) {
+        // Windows: npm installs `claude.cmd`, a batch file, and a batch file
+        // can't safely take a prompt or JSON as arguments (Rust refuses
+        // them). Run the script it points at with its interpreter instead.
+        Some((program, script)) => {
+            let mut c = Command::new(program);
+            c.arg(script);
+            c
+        }
+        None => Command::new(binary),
+    };
     cmd.current_dir(cwd).env("PATH", child_path(Some(binary)));
     cmd
+}
+
+/// For an npm `.cmd` shim (cmd-shim's format): the interpreter (`node`, or
+/// the `node.exe` beside the shim) and the script it runs.
+fn npm_shim_target(binary: &Path) -> Option<(PathBuf, PathBuf)> {
+    let ext = binary.extension()?.to_string_lossy().to_ascii_lowercase();
+    if ext != "cmd" && ext != "bat" {
+        return None;
+    }
+    let meta = std::fs::metadata(binary).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(binary).ok()?;
+    let (interpreter, script) = parse_npm_shim(&text, binary.parent()?)?;
+    let program = if interpreter.is_absolute() { Some(interpreter) } else { find_binary(&interpreter.to_string_lossy(), false) }?;
+    script.is_file().then_some((program, script))
+}
+
+/// Read cmd-shim's `"%_prog%"  "%dp0%\path\to\script.js" %*` line: the
+/// script, and `_prog`'s fallback (`node`), or `%dp0%\node.exe` when the
+/// shim's folder has one.
+fn parse_npm_shim(text: &str, dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let expand = |s: &str| -> PathBuf {
+        let rest = s.replace("%~dp0", "%dp0%");
+        let rest = rest.strip_prefix("%dp0%").map(|r| r.trim_start_matches(['\\', '/']));
+        match rest {
+            Some(r) => r.split(['\\', '/']).filter(|p| !p.is_empty()).fold(dir.to_path_buf(), |acc, p| acc.join(p)),
+            None => PathBuf::from(s),
+        }
+    };
+    let after = &text[text.find("\"%_prog%\"")? + "\"%_prog%\"".len()..];
+    let start = after.find('"')? + 1;
+    let end = start + after[start..].find('"')?;
+    let script = expand(&after[start..end]);
+    let mut interpreter = None;
+    for part in text.split("SET \"_prog=").skip(1) {
+        let value = part.split('"').next().unwrap_or("");
+        if !value.contains("dp0") && !value.is_empty() {
+            interpreter = Some(PathBuf::from(value));
+        }
+    }
+    let local_node = dir.join("node.exe");
+    let interpreter = if local_node.is_file() { local_node } else { interpreter? };
+    Some((interpreter, script))
 }
 
 /// Read a child's stdout line by line on its own thread, calling `on_line`
@@ -207,15 +303,33 @@ mod tests {
 
     #[test]
     fn finds_programs_and_runs_them() {
-        assert!(find_binary("sh", false).is_some());
+        // Windows' own shell there, as Git's sh can be slow to start on CI.
+        let (shell, flag, script, sleep) = if cfg!(windows) {
+            ("cmd", "/c", "echo out& echo err 1>&2& exit /b 3", "ping -n 6 127.0.0.1 >NUL")
+        } else {
+            ("sh", "-c", "echo out; echo err >&2; exit 3", "sleep 5")
+        };
+        assert!(find_binary(shell, false).is_some());
         assert!(find_binary("definitely-not-a-program-xyz", false).is_none());
-        let out = run_with_timeout(Command::new("sh").args(["-c", "echo out; echo err >&2; exit 3"]), Duration::from_secs(5)).unwrap();
+        let out = run_with_timeout(Command::new(shell).args([flag, script]), Duration::from_secs(5)).unwrap();
         assert_eq!(out.status, Some(3));
         assert_eq!(out.stdout.trim(), "out");
         assert_eq!(out.stderr.trim(), "err");
         let started = Instant::now();
-        assert!(run_with_timeout(Command::new("sh").args(["-c", "sleep 5"]), Duration::from_millis(200)).is_none());
+        assert!(run_with_timeout(Command::new(shell).args([flag, sleep]), Duration::from_millis(200)).is_none());
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// cmd-shim's Windows shim, as npm writes it for `claude`.
+    pub const NPM_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
+
+    #[test]
+    fn reads_npms_windows_shim() {
+        let dir = Path::new("/npm");
+        let (interp, script) = parse_npm_shim(NPM_SHIM, dir).unwrap();
+        assert_eq!(interp, PathBuf::from("node"));
+        assert_eq!(script, dir.join("node_modules").join("@anthropic-ai").join("claude-code").join("cli.js"));
+        assert!(parse_npm_shim("@echo hello", dir).is_none());
     }
 
     #[test]
@@ -223,6 +337,7 @@ mod tests {
         let p = child_path(Some(Path::new("/some/where/claude")));
         let dirs: Vec<PathBuf> = std::env::split_paths(&p).collect();
         assert_eq!(dirs[0], PathBuf::from("/some/where"));
+        #[cfg(not(windows))]
         assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
         assert_eq!(version_key("v22.11.3"), (22, 11, 3));
         assert_eq!(last_error_line("a\nError: boom\n\n").as_deref(), Some("Error: boom"));

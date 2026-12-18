@@ -1,13 +1,13 @@
 # Billable
 
-A local-first freelance time tracker, invoice generator, and tax estimator for macOS.
+A local-first freelance time tracker, invoice generator, and tax estimator for macOS and Windows.
 
 [![Latest Release](https://img.shields.io/github/v/release/bulledh-beep/Billable?label=latest&color=F5A623)](https://github.com/bulledh-beep/Billable/releases/latest)
 [![Download DMG](https://img.shields.io/badge/Download-DMG-F5A623?logo=apple&logoColor=white)](https://github.com/bulledh-beep/Billable/releases/latest)
 
 > Track time. Invoice clients. Estimate your tax set-aside. All offline. All yours.
 
-Runs natively on **every Mac**, Apple Silicon and Intel, on macOS 12 Monterey or later. Each release is one universal DMG.
+Runs natively on **every Mac**, Apple Silicon and Intel, on macOS 12 Monterey or later, and on **Windows 10 (1809 or later) and Windows 11** PCs (x64). Each release has one universal DMG and one Windows installer.
 
 ---
 
@@ -26,6 +26,14 @@ To install somewhere other than `/Applications`:
 ```bash
 INSTALL_DIR=~/Applications curl -fsSL https://raw.githubusercontent.com/bulledh-beep/Billable/main/install.sh | bash
 ```
+
+## Windows
+
+1. Download the latest `Billable-*-windows-x64-setup.exe` from [Releases](https://github.com/bulledh-beep/Billable/releases/latest)
+2. Run it. It installs for your Windows account only (no admin prompt) and adds Billable to the Start menu
+3. The installer isn't code-signed yet, so Windows SmartScreen may say "Windows protected your PC": click **More info**, then **Run anyway**
+
+Your data lives in `%APPDATA%\Billable`, separate from the program, so updating or uninstalling (Settings, Apps) never touches it. Billable checks for updates on launch and installs them itself, like on the Mac.
 
 ## Manual install
 

@@ -373,7 +373,7 @@ fn sent_dir() -> PathBuf {
     }
     // Messages is sandboxed: a file sent from outside the folders it may
     // read (Pictures is one) goes as an empty bubble or not at all.
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Pictures/FeedHQ")
+    crate::util::home_dir().unwrap_or_default().join("Pictures/FeedHQ")
 }
 
 /// Drop sent files after a day (Messages keeps its own copy).
@@ -903,7 +903,7 @@ pub struct MacMessages {
 
 impl MacMessages {
     pub fn new() -> MacMessages {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = crate::util::home_dir().unwrap_or_default();
         MacMessages { db: home.join("Library/Messages/chat.db"), groups: false }
     }
 
@@ -1286,7 +1286,7 @@ struct RowFile {
 }
 
 fn row_files(conn: &rusqlite::Connection, row: i64) -> Vec<RowFile> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = crate::util::home_dir().unwrap_or_default();
     let Ok(mut stmt) = conn.prepare(
         "SELECT a.filename, a.mime_type, a.transfer_name, a.transfer_state FROM message_attachment_join j \
          JOIN attachment a ON a.ROWID = j.attachment_id WHERE j.message_id = ?1 ORDER BY a.ROWID",

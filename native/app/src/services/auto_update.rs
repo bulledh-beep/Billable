@@ -113,13 +113,28 @@ pub fn blocker(agents_working: usize, data_busy: bool, idle_secs: Option<f64>) -
     }
 }
 
+/// Windows: seconds since the last keyboard or mouse input (GetLastInputInfo).
+#[cfg(windows)]
+fn idle_seconds() -> Option<f64> {
+    use windows_sys::Win32::{System::SystemInformation::GetTickCount, UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO}};
+    let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: a correctly sized LASTINPUTINFO.
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return None;
+    }
+    let now = unsafe { GetTickCount() };
+    Some(now.wrapping_sub(info.dwTime) as f64 / 1000.0)
+}
+
 /// Seconds since the last keyboard or mouse input (IOHIDSystem's
 /// HIDIdleTime, in nanoseconds).
+#[cfg(not(windows))]
 fn idle_seconds() -> Option<f64> {
     let out = std::process::Command::new("/usr/sbin/ioreg").args(["-c", "IOHIDSystem", "-d", "4"]).output().ok()?;
     parse_idle(&String::from_utf8_lossy(&out.stdout))
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_idle(ioreg: &str) -> Option<f64> {
     let line = ioreg.lines().find(|l| l.contains("\"HIDIdleTime\""))?;
     let value = line.rsplit('=').next()?.trim();

@@ -11,8 +11,40 @@ args = sys.argv[1:]
 
 
 def log(kind, value):
-    with open(LOG, "a") as f:
-        f.write(json.dumps({"kind": kind, "value": value}) + "\n")
+    line = (json.dumps({"kind": kind, "value": value}) + "\n").encode()
+    if os.name != "nt":
+        # Small appends land whole here.
+        with open(LOG, "ab") as f:
+            f.write(line)
+        return
+    # Windows doesn't keep appends from different processes apart, and
+    # workers share this log: one whole line per write, under a lock. A
+    # fake that was stopped mid-write can leave the lock behind: past a
+    # second it's stale.
+    lock = LOG + ".lock"
+    fd = None
+    for _ in range(500):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lock) > 1:
+                    os.remove(lock)
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.01)
+    try:
+        with open(LOG, "ab") as f:
+            f.write(line)
+    finally:
+        if fd is not None:
+            os.close(fd)
+            try:
+                os.remove(lock)
+            except OSError:
+                pass
 
 
 def out(obj):
@@ -194,9 +226,9 @@ while True:
     mid = "msg_%d" % turns
     if "edit the file" in asked:
         # An agent that changes the folder it runs in.
-        with open("a.txt", "w") as f:
+        with open("a.txt", "w", newline="\n") as f:
             f.write("one\nTWO\nthree\n")
-        with open("new.txt", "w") as f:
+        with open("new.txt", "w", newline="\n") as f:
             f.write("made by the agent\n")
         say(mid, "Edited")
         finish()

@@ -121,11 +121,16 @@ pub struct Places {
 
 impl Places {
     pub fn from_env(claude_bin: Option<PathBuf>, codex_bin: Option<PathBuf>) -> Places {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        let home = crate::util::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         Places { home, claude_bin, codex_bin }
     }
 
     fn app_support(&self) -> PathBuf {
+        // Claude for Windows keeps its settings in %APPDATA%\Claude, which
+        // is AppData\Roaming in the home folder.
+        if cfg!(windows) {
+            return self.home.join("AppData").join("Roaming").join("Claude");
+        }
         self.home.join("Library/Application Support/Claude")
     }
 }
@@ -515,8 +520,8 @@ mod tests {
     #[test]
     fn fills_in_an_app_extensions_command_and_settings() {
         let home = temp_home();
-        let base = home.join("Library/Application Support/Claude");
-        let ext = base.join("Claude Extensions/com.example.resolve");
+        let base = if cfg!(windows) { home.join("AppData").join("Roaming").join("Claude") } else { home.join("Library/Application Support/Claude") };
+        let ext = base.join("Claude Extensions").join("com.example.resolve");
         std::fs::create_dir_all(&ext).unwrap();
         std::fs::create_dir_all(base.join("Claude Extensions Settings")).unwrap();
         std::fs::write(
@@ -547,7 +552,7 @@ mod tests {
     #[test]
     fn app_servers_say_where_they_were_copied() {
         let home = temp_home();
-        let base = home.join("Library/Application Support/Claude");
+        let base = if cfg!(windows) { home.join("AppData").join("Roaming").join("Claude") } else { home.join("Library/Application Support/Claude") };
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("claude_desktop_config.json"), json!({"mcpServers": {"Control Chrome": {"command": "node", "args": ["c.js"]}}}).to_string()).unwrap();
         std::fs::write(home.join(".claude.json"), json!({"mcpServers": {"control-chrome": {"command": "node", "args": ["c.js"]}}}).to_string()).unwrap();

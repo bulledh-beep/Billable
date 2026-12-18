@@ -9,7 +9,6 @@
 use std::{
     collections::BTreeMap,
     io::Write as _,
-    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -42,7 +41,7 @@ fn load(dir: &Path) -> Stored {
 fn save(dir: &Path, stored: &Stored) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{FILE}.tmp"));
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    let mut f = super::private_file().open(&tmp)?;
     f.write_all(serde_json::to_string_pretty(stored)?.as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, path(dir))?;
@@ -60,16 +59,35 @@ pub fn get(dir: &Path, keychain_service: &str, account: &str) -> Option<String> 
     if stored.keychain_checked.iter().any(|a| a == account) {
         return None;
     }
-    let old = security_framework::passwords::get_generic_password(keychain_service, account).ok().and_then(|b| String::from_utf8(b).ok());
+    let old = keychain_get(keychain_service, account);
     stored.keychain_checked.push(account.to_string());
     if let Some(s) = &old {
         stored.secrets.insert(account.to_string(), s.clone());
     }
     if save(dir, &stored).is_ok() && old.is_some() {
-        let _ = security_framework::passwords::delete_generic_password(keychain_service, account);
+        keychain_delete(keychain_service, account);
     }
     old
 }
+
+#[cfg(target_os = "macos")]
+fn keychain_get(service: &str, account: &str) -> Option<String> {
+    security_framework::passwords::get_generic_password(service, account).ok().and_then(|b| String::from_utf8(b).ok())
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_delete(service: &str, account: &str) {
+    let _ = security_framework::passwords::delete_generic_password(service, account);
+}
+
+/// No Keychain outside the Mac, so nothing older to move.
+#[cfg(not(target_os = "macos"))]
+fn keychain_get(_service: &str, _account: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_delete(_service: &str, _account: &str) {}
 
 pub fn set(dir: &Path, account: &str, secret: &str) -> anyhow::Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -96,6 +114,7 @@ mod tests {
 
     #[test]
     fn keeps_secrets_private() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("billable-secrets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -107,8 +126,11 @@ mod tests {
         delete(&dir, "a");
         assert!(load(&dir).secrets.get("a").is_none());
         assert_eq!(get(&dir, "Billable test", "a"), None);
-        let mode = std::fs::metadata(path(&dir)).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(path(&dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

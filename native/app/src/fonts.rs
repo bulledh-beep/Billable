@@ -10,6 +10,10 @@
 //!   copy back for its own default-weight font;
 //! - Core Text reports every copy as weight 400, so GPUI can't choose among
 //!   copies sharing one family by weight. One family per weight sidesteps it.
+//!
+//! Windows has no SF Rounded, so the same copies are cut from Nunito, a
+//! rounded variable font (SIL Open Font License, `assets/fonts`) built into
+//! the Windows program.
 
 use std::borrow::Cow;
 
@@ -66,7 +70,15 @@ pub fn rounded_family(weight: u16) -> String {
     let w = WEIGHTS.iter().copied().min_by_key(|w| w.abs_diff(weight)).unwrap_or(500);
     format!("Billable Rounded {w}")
 }
-const SOURCE: &str = "/System/Library/Fonts/SFNSRounded.ttf";
+#[cfg(target_os = "macos")]
+fn source_font() -> Result<Vec<u8>> {
+    Ok(std::fs::read("/System/Library/Fonts/SFNSRounded.ttf")?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn source_font() -> Result<Vec<u8>> {
+    Ok(include_bytes!("../assets/fonts/Nunito.ttf").to_vec())
+}
 
 /// The source font with its `name` table swapped for ours, and without its
 /// STAT table: that describes the variable font's weight axis, and Core Text
@@ -97,7 +109,7 @@ fn err(e: impl std::fmt::Debug) -> anyhow::Error {
 }
 
 pub fn rounded_instances() -> Result<Vec<Cow<'static, [u8]>>> {
-    let buffer = std::fs::read(SOURCE)?;
+    let buffer = source_font()?;
     let scope = ReadScope::new(&buffer);
     let font = scope.read::<FontData<'_>>().map_err(err)?;
     let source = font.table_provider(0).map_err(err)?;
