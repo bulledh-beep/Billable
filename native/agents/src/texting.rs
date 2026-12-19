@@ -153,7 +153,7 @@ pub trait Messages: Send + 'static {
 pub enum Tapback {
     /// Billable isn't allowed to use Accessibility.
     NeedsAccessibility,
-    /// Anything else: not the newest text any more, Messages didn't take it.
+    /// Anything else: not their newest text any more, Messages didn't take it.
     Unavailable,
 }
 
@@ -944,41 +944,55 @@ impl Messages for MacMessages {
 
     fn tapback(&mut self, row: i64, kind: &str) -> Result<(), Tapback> {
         let key = tapback_key(kind).ok_or(Tapback::Unavailable)?;
-        let (guid, handle, top) = tapback_target(&self.db, row).ok_or(Tapback::Unavailable)?;
-        // Open that conversation, then Cmd-T and the tapback's number key.
-        Command::new("/usr/bin/open").arg(format!("imessage://{handle}")).output().map_err(|_| Tapback::Unavailable)?;
-        std::thread::sleep(Duration::from_millis(800));
-        let script = [
-            "on run argv",
-            "tell application \"Messages\" to activate",
-            "delay 0.4",
-            "tell application \"System Events\" to tell process \"Messages\"",
-            "set frontmost to true",
-            "keystroke \"t\" using command down",
-            "delay 0.5",
-            "keystroke (item 1 of argv)",
-            "end tell",
-            "end run",
-        ];
-        let mut cmd = Command::new("/usr/bin/osascript");
-        for line in script {
-            cmd.arg("-e").arg(line);
-        }
-        let out = cmd.arg(key).output().map_err(|_| Tapback::Unavailable)?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(if ["assistive access", "-1719", "-25211", "-1743", "Not authorized"].iter().any(|m| err.contains(m)) {
-                Tapback::NeedsAccessibility
-            } else {
-                Tapback::Unavailable
-            });
-        }
-        // Only "ok" once Messages has it.
-        for _ in 0..20 {
-            if tapback_landed(&self.db, &guid, kind, top) {
+        // A second try waits longer: the first one after a quiet spell can
+        // beat Messages to the conversation (2026-12-19: "Thanks" got none,
+        // the next "Thanks" got its heart).
+        for (attempt, wait) in [(0u8, 900u64), (1, 2_000)] {
+            let (guid, handle, top) = tapback_target(&self.db, row).ok_or(Tapback::Unavailable)?;
+            if tapback_landed(&self.db, &guid, kind, 0) {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(200));
+            // Open that conversation, then Cmd-T and the tapback's number key.
+            Command::new("/usr/bin/open").arg(format!("imessage://{handle}")).output().map_err(|_| Tapback::Unavailable)?;
+            std::thread::sleep(Duration::from_millis(wait));
+            // Escape first: an open menu or a selected bubble (left by a threaded
+            // reply) would take Cmd-T, which otherwise goes on the newest text they sent.
+            let script = [
+                "on run argv",
+                "tell application \"Messages\" to activate",
+                "delay (item 2 of argv as number)",
+                "tell application \"System Events\" to tell process \"Messages\"",
+                "set frontmost to true",
+                "key code 53",
+                "delay 0.15",
+                "keystroke \"t\" using command down",
+                "delay (item 2 of argv as number)",
+                "keystroke (item 1 of argv)",
+                "end tell",
+                "end run",
+            ];
+            let mut cmd = Command::new("/usr/bin/osascript");
+            for line in script {
+                cmd.arg("-e").arg(line);
+            }
+            let pause = if attempt == 0 { "0.5" } else { "0.9" };
+            let out = cmd.arg(key).arg(pause).output().map_err(|_| Tapback::Unavailable)?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                if ["assistive access", "-1719", "-25211", "-1743", "Not authorized"].iter().any(|m| err.contains(m)) {
+                    return Err(Tapback::NeedsAccessibility);
+                }
+                continue;
+            }
+            // Only "ok" once Messages has it.
+            for _ in 0..20 {
+                if tapback_landed(&self.db, &guid, kind, top) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            // A picker left open would swallow the next keystrokes.
+            let _ = Command::new("/usr/bin/osascript").arg("-e").arg("tell application \"System Events\" to tell process \"Messages\" to key code 53").output();
         }
         Err(Tapback::Unavailable)
     }
@@ -1096,8 +1110,9 @@ impl Messages for MacMessages {
 
 /// What a tapback on row `row` needs from Messages' database: the text's
 /// guid and sender, provided it is a text the person sent and still the
-/// newest message in its conversation (Messages' Cmd-T picker acts on the
-/// newest one). Also the newest row id, to look for the tapback after.
+/// newest text they sent in that conversation (Messages' Cmd-T picker acts on
+/// "the most recent incoming message", so this Mac's own answers after it
+/// don't get in the way). Also the newest row id, to look for the tapback after.
 pub fn tapback_target(db: &Path, row: i64) -> Option<(String, String, i64)> {
     use rusqlite::{Connection, OpenFlags, OptionalExtension};
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
@@ -1113,7 +1128,7 @@ pub fn tapback_target(db: &Path, row: i64) -> Option<(String, String, i64)> {
     let newest: Option<i64> = conn
         .query_row(
             "SELECT MAX(j.message_id) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id \
-             WHERE j.chat_id = ?1 AND COALESCE(m.associated_message_type, 0) = 0",
+             WHERE j.chat_id = ?1 AND m.is_from_me = 0 AND COALESCE(m.associated_message_type, 0) = 0",
             [chat],
             |r| r.get(0),
         )
@@ -2138,6 +2153,9 @@ mod tests {
         assert_eq!(tapback_target(&db, 1), None);
         assert_eq!(tapback_target(&db, 3), None);
         assert_eq!(tapback_target(&db, 99), None);
+        // This Mac's answer after their text: Cmd-T still goes on their text.
+        c.execute_batch("INSERT INTO message VALUES (5, 'G5', 1, 1, 0, NULL); INSERT INTO chat_message_join VALUES (1, 5);").unwrap();
+        assert_eq!(tapback_target(&db, 2), Some(("G2".into(), "+15551234567".into(), 5)));
         // A tapback on the newest text doesn't count as a newer message.
         c.execute_batch("INSERT INTO message VALUES (4, 'G4', 1, 1, 2000, 'p:0/G2'); INSERT INTO chat_message_join VALUES (1, 4);").unwrap();
         assert!(tapback_target(&db, 2).is_some());
