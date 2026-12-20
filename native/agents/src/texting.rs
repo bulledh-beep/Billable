@@ -146,6 +146,20 @@ pub trait Messages: Send + 'static {
     fn reply(&mut self, _row: i64, _body: &str) -> Result<(), Tapback> {
         Err(Tapback::Unavailable)
     }
+    /// Texts from `handles`, already read (row `after` or before), that were
+    /// edited or unsent in the last half hour.
+    fn edits(&mut self, _handles: &[String], _after: i64) -> Vec<Edit> {
+        Vec::new()
+    }
+    /// The Messages row of the text `send` just sent, when it's known.
+    fn sent_row(&mut self) -> Option<i64> {
+        None
+    }
+    /// Messages' error on a text this Mac sent earlier (the red "Not
+    /// Delivered"), once there is one.
+    fn row_error(&mut self, _row: i64) -> Option<i64> {
+        None
+    }
 }
 
 /// Why a tapback wasn't added.
@@ -195,6 +209,24 @@ pub struct Inbound {
     pub files: Vec<InboundFile>,
     /// The group chat it was said in; None for a text to this Mac alone.
     pub chat: Option<InChat>,
+    /// When Messages says it was sent (RFC 3339), so a text that reaches
+    /// FeedHQ late is read as sent then, not now.
+    pub sent_at: Option<String>,
+    /// What came with it that couldn't be passed on: (kind, why). Kinds:
+    /// video, audio, pdf, image, sticker, location, contact, file. Whys:
+    /// unsupported, too_big, over_limit.
+    pub skipped: Vec<(String, String)>,
+}
+
+/// A text the person changed after sending it (Messages' Edit or Undo Send).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Edit {
+    pub row: i64,
+    /// The words now; empty for a text they unsent.
+    pub body: String,
+    pub from: String,
+    /// Messages' time of the change, to tell one edit from the next.
+    pub stamp: i64,
 }
 
 /// A group chat in Messages, for FeedHQ: its chat id (to send back to),
@@ -221,7 +253,9 @@ pub struct InboundFile {
 }
 
 /// At most this many files per text, as FeedHQ takes them.
-const FILES_PER_TEXT: usize = 3;
+const FILES_PER_TEXT: usize = 4;
+/// Base64 of one text's files together, so one text always fits a check-in.
+const TEXT_BASE64: usize = 2_800_000;
 /// FeedHQ's cap on one file's base64 (1.6 MB), as raw bytes.
 const FILE_BYTES: usize = 1_200_000;
 /// Base64 in one check-in, under FeedHQ's 4 MB request cap; the rest of
@@ -268,7 +302,22 @@ struct Saved {
     /// "This Mac handles texting" is off: never take texting on this Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     off: bool,
+    /// The newest outbound ids this Mac sent, so a text FeedHQ hands out
+    /// again after Billable restarts (it hadn't heard yet) isn't sent twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sent: Vec<String>,
+    /// Send reports FeedHQ hasn't had yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reports: Vec<Value>,
 }
+
+/// How many sent ids are kept between launches.
+const SENT_KEPT: usize = 300;
+/// A sent text is watched this long for Messages' "Not Delivered".
+const DELIVERY_WATCH: Duration = Duration::from_secs(10 * 60);
+/// After FeedHQ refuses the token, ask again this often (it used to stop
+/// for good, until Billable was restarted).
+const REFUSED_POLL: Duration = Duration::from_secs(5 * 60);
 
 const DEFAULT_POLL: u64 = 15;
 /// How often Messages is looked at between check-ins.
@@ -400,10 +449,20 @@ impl Run {
         // never wait for someone to wake it.
         let mut keeper = crate::keeper::Keeper::default();
         let mut enabled = false;
-        let mut sent_report: Vec<Value> = Vec::new();
+        // Reports from before a restart go first.
+        let mut sent_report: Vec<Value> = saved.reports.clone();
         let mut started_report: Vec<Value> = Vec::new();
         // Outbound ids already sent (or tried): FeedHQ may hand one out again before it hears.
-        let mut done_out: HashSet<String> = HashSet::new();
+        // The ones that went are kept between launches.
+        let mut done_out: HashSet<String> = saved.sent.iter().cloned().collect();
+        // Texts sent lately, watched for Messages' "Not Delivered": (id, row, when).
+        let mut watched: Vec<(String, i64, Instant)> = Vec::new();
+        // Rows passed on from beyond the mark while an earlier text waits for its picture.
+        let mut passed: HashSet<i64> = HashSet::new();
+        // Edits and unsends already told to FeedHQ: row and Messages' time of the change.
+        let mut told_edits: HashMap<i64, i64> = HashMap::new();
+        // How each tapback went, told to FeedHQ once.
+        let mut tap_report: Vec<Value> = Vec::new();
         let mut done_starts: HashSet<String> = HashSet::new();
         // Starts that failed: tries so far, when to try again, and why.
         let mut start_retry: HashMap<String, (u32, Instant, String)> = HashMap::new();
@@ -435,18 +494,32 @@ impl Run {
             let mut inbound: Vec<Inbound> = Vec::new();
             let mut newest = saved.after;
             let mut problem = None;
+            let mut edits: Vec<Edit> = Vec::new();
             if let (true, Some(_)) = (enabled, &saved.handle) {
                 match self.messages.read(&saved.senders(), saved.after) {
                     Ok((got, top)) => {
+                        // Already passed on from beyond the mark (see `passed`).
+                        let got: Vec<Inbound> = got.into_iter().filter(|m| !passed.contains(&m.row)).collect();
                         if !got.is_empty() {
                             breaker.inbound(Instant::now());
                         }
                         inbound = got;
-                        newest = Some(top.max(saved.after.unwrap_or(0)));
+                        newest = Some(mark_after(saved.after, top));
                     }
                     Err(e) => problem = Some(e),
                 }
+                if let Some(after) = saved.after {
+                    edits = self.messages.edits(&saved.senders(), after).into_iter().filter(|e| told_edits.get(&e.row) != Some(&e.stamp)).collect();
+                }
             }
+            // A text Messages took and then couldn't deliver: FeedHQ hears it failed after all.
+            watched.retain(|(id, row, at)| {
+                if let Some(code) = self.messages.row_error(*row) {
+                    sent_report.push(json!({ "id": id, "ok": false, "error": format!("Messages couldn't deliver it (error {code}).") }));
+                    return false;
+                }
+                at.elapsed() < DELIVERY_WATCH
+            });
             let mut body = json!({
                 "inbound": inbound.iter().map(|m| {
                     let mut item = json!({ "externalId": m.row.to_string(), "body": clip(&m.body, 4000) });
@@ -458,6 +531,12 @@ impl Run {
                     }
                     if !m.files.is_empty() {
                         item["attachments"] = json!(m.files.iter().map(|f| json!({ "mediaType": f.media_type, "data": f.data })).collect::<Vec<_>>());
+                    }
+                    if let Some(at) = &m.sent_at {
+                        item["sentAt"] = json!(at);
+                    }
+                    if !m.skipped.is_empty() {
+                        item["skipped"] = json!(m.skipped.iter().map(|(kind, why)| json!({ "kind": kind, "why": why })).collect::<Vec<_>>());
                     }
                     item
                 }).collect::<Vec<_>>(),
@@ -484,6 +563,12 @@ impl Run {
             if !start_errors.is_empty() {
                 body["startErrors"] = json!(start_errors);
             }
+            if !tap_report.is_empty() {
+                body["reactionResults"] = json!(tap_report);
+            }
+            if !edits.is_empty() {
+                body["edits"] = json!(edits.iter().map(|e| json!({ "externalId": e.row.to_string(), "body": clip(&e.body, 4000), "from": e.from })).collect::<Vec<_>>());
+            }
             body["texting"] = json!(if saved.off { "off" } else if claim { "claim" } else { "auto" });
             let res = http
                 .post(format!("{}/api/bots/texts", self.origin))
@@ -496,9 +581,12 @@ impl Run {
             let reply = match outcome {
                 Ok((200, text)) => serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
                 Ok((401, _)) => {
+                    // Refused: said in Settings, and asked again now and then. A token FeedHQ
+                    // takes again (it was a passing fault on its side) picks texting back up
+                    // without Billable being restarted.
                     self.set(|s| s.refused = true);
-                    self.stop.store(true, Ordering::SeqCst);
-                    return;
+                    self.nap(REFUSED_POLL);
+                    continue;
                 }
                 other => {
                     failures += 1;
@@ -513,12 +601,23 @@ impl Run {
             };
             failures = 0;
             claim = false;
+            self.set(|s| s.refused = false);
             // FeedHQ has what was sent: start over.
             sent_report.clear();
             started_report.clear();
             start_errors.clear();
-            if newest != saved.after {
+            tap_report.clear();
+            for e in &edits {
+                told_edits.insert(e.row, e.stamp);
+            }
+            // FeedHQ has these rows; the ones beyond the mark aren't sent again.
+            passed.extend(inbound.iter().map(|m| m.row));
+            if let Some(mark) = newest {
+                passed.retain(|row| *row > mark);
+            }
+            if newest != saved.after || !saved.reports.is_empty() {
                 saved.after = newest;
+                saved.reports.clear();
                 save(&self.state_file, &saved);
             }
 
@@ -593,7 +692,10 @@ impl Run {
                 if !enabled || !done_taps.insert(format!("{row}:{kind}")) || tapback_key(kind).is_none() {
                     continue;
                 }
-                tapbacks = Some(match self.messages.tapback(row, kind) {
+                let went = self.messages.tapback(row, kind);
+                // Each one by its text, so FeedHQ can say in words the one that didn't land.
+                tap_report.push(json!({ "externalId": row.to_string(), "ok": went.is_ok() }));
+                tapbacks = Some(match went {
                     Ok(()) => "ok",
                     Err(Tapback::NeedsAccessibility) => "needs_accessibility",
                     Err(Tapback::Unavailable) => "unavailable",
@@ -602,6 +704,10 @@ impl Run {
             for out in handed("outbound") {
                 let (Some(id), Some(text)) = (out.get("id").and_then(Value::as_str), out.get("body").and_then(Value::as_str)) else { continue };
                 if !done_out.insert(id.to_string()) {
+                    // Sent before a restart and handed out again: FeedHQ never heard. Told again, not sent again.
+                    if saved.sent.iter().any(|s| s == id) && !sent_report.iter().any(|r| r.get("id").and_then(Value::as_str) == Some(id)) {
+                        sent_report.push(json!({ "id": id, "ok": true }));
+                    }
                     continue;
                 }
                 // `chat`: an answer in a group goes to the group; `to`: a guest's reply goes to the guest.
@@ -629,7 +735,7 @@ impl Run {
                     .and_then(|r| r.parse::<i64>().ok())
                     .filter(|_| files.is_empty() && !text.trim().is_empty() && to.is_some() && to == saved.handle);
                 let result = match (&to, enabled) {
-                    (Some(_), true) if !breaker.allow(Instant::now()) => Err(crate::breaker::TRIPPED.to_string()),
+                    (Some(h), true) if !breaker.allow_to(Instant::now(), &handle_key(h)) => Err(crate::breaker::TRIPPED.to_string()),
                     (Some(h), true) => match reply_row {
                         Some(row) => match self.messages.reply(row, text) {
                             Ok(()) => Ok(()),
@@ -647,10 +753,23 @@ impl Run {
                 if let Err(e) = &result {
                     problem = Some(e.clone());
                 }
+                if result.is_ok() {
+                    if let Some(row) = self.messages.sent_row() {
+                        watched.push((id.to_string(), row, Instant::now()));
+                    }
+                    saved.sent.push(id.to_string());
+                    if saved.sent.len() > SENT_KEPT {
+                        let extra = saved.sent.len() - SENT_KEPT;
+                        saved.sent.drain(..extra);
+                    }
+                }
                 sent_report.push(match result {
                     Ok(()) => json!({ "id": id, "ok": true }),
                     Err(e) => json!({ "id": id, "ok": false, "error": clip(&e, 500) }),
                 });
+                // Kept until FeedHQ has it: a restart right after a send still reports it.
+                saved.reports = sent_report.clone();
+                save(&self.state_file, &saved);
             }
             for job in handed("starts") {
                 let Some(id) = job.get("messageId").and_then(Value::as_str) else { continue };
@@ -744,7 +863,7 @@ impl Run {
             });
             // Report what was just sent straight away; otherwise wait,
             // looking at Messages every second for a new text to pass on.
-            let wait = if !sent_report.is_empty() || !started_report.is_empty() || !start_errors.is_empty() {
+            let wait = if !sent_report.is_empty() || !started_report.is_empty() || !start_errors.is_empty() || !tap_report.is_empty() {
                 1
             } else if enabled {
                 reply.get("nextPollSeconds").and_then(Value::as_u64).unwrap_or(DEFAULT_POLL).clamp(1, 300)
@@ -834,6 +953,44 @@ impl Saved {
     }
 }
 
+/// The row to read after next. `top` is what the read says to carry on
+/// from; it is never behind the mark, unless Messages' database started over
+/// (a restore, a new user): then its rows are numbered from the start again,
+/// and the mark moves back to its newest row. It used to stay where it was,
+/// and nothing was read until the new numbers passed the old ones.
+pub fn mark_after(after: Option<i64>, top: i64) -> i64 {
+    match after {
+        Some(mark) if top < mark => {
+            eprintln!("texting: Messages' rows start over ({top} is below {mark}); reading from there");
+            top
+        }
+        Some(mark) => top.max(mark),
+        None => top,
+    }
+}
+
+/// Run a command, but not for ever: Messages showing a sheet or an alert
+/// can leave a script waiting, and nothing is read or sent while it does.
+fn run_limited(cmd: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let began = Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output();
+        }
+        if began.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Messages didn't answer in time"));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// The longest a script that sends or reacts may take.
+const SCRIPT_LIMIT: Duration = Duration::from_secs(20);
+
 fn load(path: &Path) -> Saved {
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
@@ -899,16 +1056,20 @@ pub fn attributed_text(blob: &[u8]) -> Option<String> {
 pub struct MacMessages {
     db: PathBuf,
     groups: bool,
+    /// Rows whose picture is still arriving, and when each was first seen so.
+    waiting: HashMap<i64, Instant>,
+    /// The row of the text `send` just sent.
+    last_sent: Option<i64>,
 }
 
 impl MacMessages {
     pub fn new() -> MacMessages {
         let home = crate::util::home_dir().unwrap_or_default();
-        MacMessages { db: home.join("Library/Messages/chat.db"), groups: false }
+        MacMessages { db: home.join("Library/Messages/chat.db"), groups: false, waiting: HashMap::new(), last_sent: None }
     }
 
     pub fn at(db: PathBuf) -> MacMessages {
-        MacMessages { db, groups: false }
+        MacMessages { db, groups: false, waiting: HashMap::new(), last_sent: None }
     }
 }
 
@@ -953,8 +1114,13 @@ impl Messages for MacMessages {
                 return Ok(());
             }
             // Open that conversation, then Cmd-T and the tapback's number key.
-            Command::new("/usr/bin/open").arg(format!("imessage://{handle}")).output().map_err(|_| Tapback::Unavailable)?;
+            run_limited(Command::new("/usr/bin/open").arg(format!("imessage://{handle}")), SCRIPT_LIMIT).map_err(|_| Tapback::Unavailable)?;
             std::thread::sleep(Duration::from_millis(wait));
+            // Looked at again just before the keys go: a text that arrived while the
+            // conversation opened would take the reaction meant for this one.
+            if tapback_target(&self.db, row).is_none() {
+                return Err(Tapback::Unavailable);
+            }
             // Escape first: an open menu or a selected bubble (left by a threaded
             // reply) would take Cmd-T, which otherwise goes on the newest text they sent.
             let script = [
@@ -976,7 +1142,7 @@ impl Messages for MacMessages {
                 cmd.arg("-e").arg(line);
             }
             let pause = if attempt == 0 { "0.5" } else { "0.9" };
-            let out = cmd.arg(key).arg(pause).output().map_err(|_| Tapback::Unavailable)?;
+            let out = run_limited(cmd.arg(key).arg(pause), SCRIPT_LIMIT).map_err(|_| Tapback::Unavailable)?;
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
                 if ["assistive access", "-1719", "-25211", "-1743", "Not authorized"].iter().any(|m| err.contains(m)) {
@@ -992,14 +1158,14 @@ impl Messages for MacMessages {
                 std::thread::sleep(Duration::from_millis(200));
             }
             // A picker left open would swallow the next keystrokes.
-            let _ = Command::new("/usr/bin/osascript").arg("-e").arg("tell application \"System Events\" to tell process \"Messages\" to key code 53").output();
+            let _ = run_limited(Command::new("/usr/bin/osascript").arg("-e").arg("tell application \"System Events\" to tell process \"Messages\" to key code 53"), Duration::from_secs(5));
         }
         Err(Tapback::Unavailable)
     }
 
     fn reply(&mut self, row: i64, body: &str) -> Result<(), Tapback> {
         let target = reply_target(&self.db, row).ok_or(Tapback::Unavailable)?;
-        Command::new("/usr/bin/open").arg(format!("imessage://{}", target.handle)).output().map_err(|_| Tapback::Unavailable)?;
+        run_limited(Command::new("/usr/bin/open").arg(format!("imessage://{}", target.handle)), SCRIPT_LIMIT).map_err(|_| Tapback::Unavailable)?;
         std::thread::sleep(Duration::from_millis(900));
         // Find their text in the conversation by its first words, open its menu
         // (what a right-click does), pick Reply, paste the words and send. The
@@ -1049,16 +1215,20 @@ impl Messages for MacMessages {
         for line in script {
             cmd.arg("-e").arg(line);
         }
-        let out = cmd.arg(&target.quote).arg(body).output().map_err(|_| Tapback::Unavailable)?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            if ["assistive access", "-1719", "-25211", "-1743", "Not authorized"].iter().any(|m| err.contains(m)) {
-                return Err(Tapback::NeedsAccessibility);
+        // Cut off (a sheet or alert in Messages): the words may still have gone, so the
+        // conversation is checked below either way.
+        if let Ok(out) = run_limited(cmd.arg(&target.quote).arg(body), SCRIPT_LIMIT) {
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                if ["assistive access", "-1719", "-25211", "-1743", "Not authorized"].iter().any(|m| err.contains(m)) {
+                    return Err(Tapback::NeedsAccessibility);
+                }
             }
         }
         // Ok once anything from this Mac landed in that conversation since: a
-        // reply that went unthreaded still went, and mustn't go twice.
-        for _ in 0..25 {
+        // reply that went unthreaded still went, and mustn't go twice. Given
+        // twelve seconds: one that landed late was sent again as a plain text.
+        for _ in 0..60 {
             if reply_landed(&self.db, target.chat, target.top) {
                 return Ok(());
             }
@@ -1068,7 +1238,22 @@ impl Messages for MacMessages {
     }
 
     fn read(&mut self, handles: &[String], after: Option<i64>) -> Result<(Vec<Inbound>, i64), String> {
-        read_chat_db_opts(&self.db, handles, after, true, self.groups)
+        if let Some(mark) = after {
+            self.waiting.retain(|row, _| *row > mark);
+        }
+        read_chat_db_full(&self.db, handles, after, true, self.groups, Some(&mut self.waiting))
+    }
+
+    fn edits(&mut self, handles: &[String], after: i64) -> Vec<Edit> {
+        read_edits(&self.db, handles, after)
+    }
+
+    fn sent_row(&mut self) -> Option<i64> {
+        self.last_sent.take()
+    }
+
+    fn row_error(&mut self, row: i64) -> Option<i64> {
+        sent_error(&self.db, row)
     }
 
     fn peek(&mut self, handles: &[String], after: i64) -> bool {
@@ -1095,8 +1280,25 @@ impl Messages for MacMessages {
         for line in script {
             cmd.arg("-e").arg(line);
         }
-        let out = cmd.arg(body).arg(handle).output().map_err(|e| format!("Couldn't run Messages: {e}"))?;
+        self.last_sent = None;
+        let top = top_row(&self.db);
+        let out = run_limited(cmd.arg(body).arg(handle), SCRIPT_LIMIT).map_err(|e| format!("Couldn't run Messages: {e}"))?;
         if out.status.success() {
+            // "Sent" used to mean the script ran. Messages' own row is looked at too: an
+            // error on it right away (iMessage signed out, no such address) is a failed
+            // send, and the row is kept to catch a "Not Delivered" that shows up later.
+            if let Some(top) = top {
+                for _ in 0..12 {
+                    if let Some((row, error)) = sent_after(&self.db, top) {
+                        if error != 0 {
+                            return Err(format!("Messages couldn't deliver it (error {error})."));
+                        }
+                        self.last_sent = Some(row);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
             return Ok(());
         }
         let err = String::from_utf8_lossy(&out.stderr);
@@ -1106,6 +1308,83 @@ impl Messages for MacMessages {
             format!("Messages couldn't send it: {}", clip(err.trim(), 300))
         })
     }
+}
+
+/// The newest text this Mac sent after row `after`: its row and Messages'
+/// error on it (0 for none). None while there's no such row.
+pub fn sent_after(db: &Path, after: i64) -> Option<(i64, i64)> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    conn.query_row(
+        "SELECT ROWID, COALESCE(error, 0) FROM message WHERE ROWID > ?1 AND is_from_me = 1 AND COALESCE(associated_message_type, 0) = 0 ORDER BY ROWID DESC LIMIT 1",
+        [after],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()?
+}
+
+/// Messages' error on a text this Mac sent (row `row`), when it has one.
+pub fn sent_error(db: &Path, row: i64) -> Option<i64> {
+    use rusqlite::{Connection, OpenFlags};
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let error: i64 = conn.query_row("SELECT COALESCE(error, 0) FROM message WHERE ROWID = ?1 AND is_from_me = 1", [row], |r| r.get(0)).ok()?;
+    (error != 0).then_some(error)
+}
+
+/// Seconds since 2001 (how chat.db counts) for a `date` value, which newer
+/// macOS keeps in nanoseconds.
+fn db_secs(date: i64) -> f64 {
+    if date > 100_000_000_000 {
+        date as f64 / 1e9
+    } else {
+        date as f64
+    }
+}
+
+/// When Messages says row `row` was sent, as RFC 3339.
+fn row_sent_at(conn: &rusqlite::Connection, row: i64) -> Option<String> {
+    let date: i64 = conn.query_row("SELECT date FROM message WHERE ROWID = ?1", [row], |r| r.get(0)).ok()?;
+    if date <= 0 {
+        return None;
+    }
+    let at = chrono::DateTime::from_timestamp((db_secs(date) + 978_307_200.0) as i64, 0)?;
+    Some(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+/// Texts from `handles` at or before row `after` that the person edited or
+/// unsent in the last half hour (one-to-one only). Messages changes the row
+/// in place, so these never show up as new rows. Empty on a macOS whose
+/// Messages has no edits (before 13).
+pub fn read_edits(db: &Path, handles: &[String], after: i64) -> Vec<Edit> {
+    use rusqlite::{Connection, OpenFlags};
+    let Ok(conn) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { return Vec::new() };
+    let want: HashSet<String> = handles.iter().map(|h| handle_key(h)).filter(|k| !k.is_empty()).collect();
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) - 978_307_200.0 - 30.0 * 60.0;
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT m.ROWID, m.text, m.attributedBody, h.id, COALESCE(m.date_edited, 0), COALESCE(m.date_retracted, 0) FROM message m JOIN handle h ON h.ROWID = m.handle_id \
+         WHERE m.ROWID <= ?1 AND m.ROWID > ?1 - 500 AND m.is_from_me = 0 AND (m.cache_roomnames IS NULL OR m.cache_roomnames = '') \
+         AND COALESCE(m.associated_message_type, 0) = 0 AND (COALESCE(m.date_edited, 0) > 0 OR COALESCE(m.date_retracted, 0) > 0) \
+         AND (CASE WHEN m.date > 100000000000 THEN m.date / 1000000000.0 ELSE m.date END) > ?2 ORDER BY m.ROWID LIMIT 20",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map(rusqlite::params![after, since], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<Vec<u8>>>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?))
+    });
+    let Ok(rows) = rows else { return Vec::new() };
+    rows.flatten()
+        .filter(|(_, _, _, from, _, _)| want.contains(&handle_key(from)))
+        .filter_map(|(row, text, blob, from, edited, retracted)| {
+            if retracted > 0 {
+                return Some(Edit { row, body: String::new(), from, stamp: retracted });
+            }
+            let body = text.filter(|t| !t.trim().is_empty()).or_else(|| blob.as_deref().and_then(attributed_text)).unwrap_or_default();
+            let body = body.replace('\u{fffc}', "").trim().to_string();
+            // An edit with no words to show for it isn't told (nothing to act on).
+            (!body.is_empty()).then_some(Edit { row, body, from, stamp: edited })
+        })
+        .collect()
 }
 
 /// What a tapback on row `row` needs from Messages' database: the text's
@@ -1296,6 +1575,7 @@ pub fn read_chat_db(db: &Path, handles: &[String], after: Option<i64>) -> Result
 struct RowFile {
     path: Option<PathBuf>,
     mime: String,
+    name: String,
     /// The transfer is finished (transfer_state 5) and the file is there.
     ready: bool,
 }
@@ -1319,10 +1599,31 @@ fn row_files(conn: &rusqlite::Connection, row: i64) -> Vec<RowFile> {
             let name = name.or_else(|| path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
             let mime = mime.filter(|m| !m.is_empty()).unwrap_or_else(|| mime_of(&name).to_string());
             let ready = state.is_none_or(|s| s == 5) && path.as_ref().is_some_and(|p| p.is_file());
-            RowFile { path, mime, ready }
+            RowFile { path, mime, name, ready }
         })
-        .filter(|f| wanted(&f.mime))
+        // A link's preview isn't something they sent.
+        .filter(|f| !f.name.ends_with(".pluginPayloadAttachment"))
         .collect()
+}
+
+/// What to call a file that can't be passed on, for FeedHQ's `skipped`.
+fn skipped_kind(f: &RowFile) -> &'static str {
+    let name = f.name.to_ascii_lowercase();
+    if f.mime == "application/pdf" {
+        "pdf"
+    } else if f.mime.starts_with("image/") {
+        "image"
+    } else if f.mime.starts_with("video/") || name.ends_with(".mov") || name.ends_with(".mp4") {
+        "video"
+    } else if f.mime.starts_with("audio/") || name.ends_with(".caf") || name.ends_with(".m4a") || name.ends_with(".amr") {
+        "audio"
+    } else if name.ends_with(".vcf") || f.mime.contains("vcard") {
+        "contact"
+    } else if name.ends_with(".loc.vcf") || f.mime.contains("vlocation") {
+        "location"
+    } else {
+        "file"
+    }
 }
 
 /// Pictures and PDFs only (no video, audio or contact cards).
@@ -1427,6 +1728,18 @@ fn row_chat(conn: &rusqlite::Connection, row: i64) -> Option<InChat> {
 /// group chats too, each with its chat (words only: a group's pictures stay
 /// in Messages).
 pub fn read_chat_db_opts(db: &Path, handles: &[String], after: Option<i64>, files: bool, groups: bool) -> Result<(Vec<Inbound>, i64), String> {
+    read_chat_db_full(db, handles, after, files, groups, None)
+}
+
+/// `read_chat_db_opts`, and with `waiting` a file still arriving is given
+/// `FILE_WAIT_SECS` from when this Mac first saw it (not from when the text
+/// was sent: after the Mac was offline every row looks old, and the text
+/// went without its picture).
+///
+/// A text whose file is still arriving holds back that person's later texts
+/// only. Other people's texts (words only) after it are passed on now, from
+/// beyond the mark; the caller keeps their rows so they aren't sent twice.
+pub fn read_chat_db_full(db: &Path, handles: &[String], after: Option<i64>, files: bool, groups: bool, mut waiting: Option<&mut HashMap<i64, Instant>>) -> Result<(Vec<Inbound>, i64), String> {
     use rusqlite::{Connection, OpenFlags};
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_| FULL_DISK.to_string())?;
     let top: i64 = conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).map_err(|e| {
@@ -1458,6 +1771,8 @@ pub fn read_chat_db_opts(db: &Path, handles: &[String], after: Option<i64>, file
     // A row whose file is still arriving, or that would make this check-in
     // too big: stop before it, and carry on from there next time.
     let mut stop_before: Option<i64> = None;
+    // People whose text is waiting for its file: their later texts wait too, in order.
+    let mut held: HashSet<String> = HashSet::new();
     for row in rows.flatten() {
         let (id, text, blob, from, room) = row;
         read += 1;
@@ -1467,6 +1782,17 @@ pub fn read_chat_db_opts(db: &Path, handles: &[String], after: Option<i64>, file
         }
         let body = text.filter(|t| !t.trim().is_empty()).or_else(|| blob.as_deref().and_then(attributed_text)).unwrap_or_default();
         let body = body.replace('\u{fffc}', "").trim().to_string();
+        if stop_before.is_some() {
+            // Beyond a text that's waiting for its file: someone else's plain words go
+            // now; anything with a file, in a group, or from the same person waits.
+            if room.is_empty() && !body.is_empty() && !held.contains(&handle_key(&from)) && row_files(&conn, id).is_empty() {
+                let sent_at = row_sent_at(&conn, id);
+                out.push(Inbound { row: id, body, from, sent_at, ..Default::default() });
+            } else {
+                held.insert(handle_key(&from));
+            }
+            continue;
+        }
         if !room.is_empty() {
             // A group text: its words and its chat, or nothing. A tapback
             // ("Loved “FeedHQ …”") isn't a text, so it never wakes FeedHQ.
@@ -1476,32 +1802,57 @@ pub fn read_chat_db_opts(db: &Path, handles: &[String], after: Option<i64>, file
                 continue;
             }
             if let (false, Some(chat)) = (body.is_empty(), row_chat(&conn, id)) {
-                out.push(Inbound { row: id, body, from, files: Vec::new(), chat: Some(chat) });
+                let sent_at = row_sent_at(&conn, id);
+                out.push(Inbound { row: id, body, from, chat: Some(chat), sent_at, ..Default::default() });
             }
             continue;
         }
-        let found = row_files(&conn, id);
+        let all = row_files(&conn, id);
         if !files {
             last = last.max(id);
-            if !body.is_empty() || !found.is_empty() {
-                out.push(Inbound { row: id, body, from, files: Vec::new(), chat: None });
+            if !body.is_empty() || !all.is_empty() {
+                out.push(Inbound { row: id, body, from, ..Default::default() });
             }
             continue;
         }
-        if found.iter().any(|f| !f.ready) && row_age(&conn, id).is_none_or(|age| age < FILE_WAIT_SECS) {
+        let arriving = all.iter().any(|f| wanted(&f.mime) && !f.ready);
+        let still_time = match waiting.as_deref_mut() {
+            Some(seen) => seen.entry(id).or_insert_with(Instant::now).elapsed().as_secs_f64() < FILE_WAIT_SECS,
+            None => row_age(&conn, id).is_none_or(|age| age < FILE_WAIT_SECS),
+        };
+        if arriving && still_time {
             stop_before = Some(id);
-            break;
+            held.insert(handle_key(&from));
+            continue;
         }
-        let made: Vec<InboundFile> = found.iter().filter(|f| f.ready).filter_map(prepare_file).take(FILES_PER_TEXT).collect();
-        let size: usize = made.iter().map(|f| f.data.len()).sum();
+        // What can't go to FeedHQ is named, so it can say so: a video or voice memo,
+        // a PDF or picture too big, the files past what one text carries.
+        let mut skipped: Vec<(String, String)> = Vec::new();
+        let mut made: Vec<InboundFile> = Vec::new();
+        let mut size = 0usize;
+        for f in &all {
+            if !wanted(&f.mime) || !f.ready {
+                skipped.push((skipped_kind(f).to_string(), "unsupported".to_string()));
+                continue;
+            }
+            match prepare_file(f) {
+                Some(file) if made.len() < FILES_PER_TEXT && size + file.data.len() <= TEXT_BASE64 => {
+                    size += file.data.len();
+                    made.push(file);
+                }
+                Some(_) => skipped.push((skipped_kind(f).to_string(), "over_limit".to_string())),
+                None => skipped.push((skipped_kind(f).to_string(), "too_big".to_string())),
+            }
+        }
         if batch > 0 && batch + size > BATCH_BASE64 {
             stop_before = Some(id);
             break;
         }
         batch += size;
         last = last.max(id);
-        if !body.is_empty() || !made.is_empty() {
-            out.push(Inbound { row: id, body, from, files: made, chat: None });
+        if !body.is_empty() || !made.is_empty() || !skipped.is_empty() {
+            let sent_at = row_sent_at(&conn, id);
+            out.push(Inbound { row: id, body, from, files: made, chat: None, sent_at, skipped });
         }
     }
     let newest = match stop_before {
@@ -1637,7 +1988,7 @@ mod tests {
              INSERT INTO message VALUES (6, '  START  ', NULL, 1, 0, '');",
         );
         let (got, top) = read_chat_db(&db, &hs(&["+1 555 123 4567"]), Some(1)).unwrap();
-        assert_eq!(got, vec![Inbound { row: 2, body: "YES".into(), from: "+15551234567".into(), files: vec![], chat: None }, Inbound { row: 6, body: "START".into(), from: "+15551234567".into(), files: vec![], chat: None }]);
+        assert_eq!(got, vec![Inbound { row: 2, body: "YES".into(), from: "+15551234567".into(), files: vec![], chat: None, ..Default::default() }, Inbound { row: 6, body: "START".into(), from: "+15551234567".into(), files: vec![], chat: None, ..Default::default() }]);
         assert_eq!(top, 6);
         assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
         // Texts from the person's Apple ID email count too, once FeedHQ
@@ -1649,7 +2000,7 @@ mod tests {
         );
         assert!(read_chat_db(&db, &hs(&["+15551234567"]), Some(6)).unwrap().0.is_empty());
         let (got, _) = read_chat_db(&db, &hs(&["5551234567", "todd@icloud.com"]), Some(6)).unwrap();
-        assert_eq!(got, vec![Inbound { row: 7, body: "from my email".into(), from: "Todd@iCloud.com".into(), files: vec![], chat: None }]);
+        assert_eq!(got, vec![Inbound { row: 7, body: "from my email".into(), from: "Todd@iCloud.com".into(), files: vec![], chat: None, ..Default::default() }]);
         assert!(read_chat_db(&db, &[], Some(0)).unwrap().0.is_empty());
         assert_eq!(read_chat_db(&dir.join("missing/chat.db"), &hs(&["x"]), None).unwrap_err(), FULL_DISK);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1690,7 +2041,11 @@ mod tests {
         // are left out; the text whose file is still arriving waits.
         let (got, newest) = read_chat_db(&db, &hs, Some(0)).unwrap();
         let data = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 tiny");
-        assert_eq!(got, vec![Inbound { row: 1, body: String::new(), from: "+15551234567".into(), files: vec![InboundFile { media_type: "application/pdf".into(), data }], chat: None }]);
+        // The video and the too-big PDF are named, so the person can be told.
+        let skipped = vec![("video".to_string(), "unsupported".to_string()), ("pdf".to_string(), "too_big".to_string())];
+        let sent_at = got[0].sent_at.clone();
+        assert!(sent_at.as_deref().is_some_and(|s| s.ends_with('Z') && s.len() == 20), "{sent_at:?}");
+        assert_eq!(got, vec![Inbound { row: 1, body: String::new(), from: "+15551234567".into(), files: vec![InboundFile { media_type: "application/pdf".into(), data }], chat: None, sent_at, skipped }]);
         assert_eq!(newest, 1);
         // A quick look still sees it, without making files.
         assert!(read_chat_db_with(&db, &hs, Some(1), false).unwrap().0.len() == 1);
@@ -1710,6 +2065,48 @@ mod tests {
         .unwrap();
         let (got, _) = read_chat_db(&db, &hs, Some(2)).unwrap();
         assert_eq!((got[0].body.as_str(), got[0].files.len()), ("stuck", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_mark_moves_back_when_messages_rows_start_over() {
+        assert_eq!(mark_after(None, 40), 40);
+        assert_eq!(mark_after(Some(40), 44), 44);
+        assert_eq!(mark_after(Some(40), 40), 40);
+        // A restored or new Messages database numbers its rows from the start.
+        assert_eq!(mark_after(Some(973), 12), 12);
+    }
+
+    #[test]
+    fn sees_edited_and_unsent_texts() {
+        let dir = std::env::temp_dir().join(format!("billable-texting-edits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chat.db");
+        let now = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - 978_307_200) as i64 * 1_000_000_000;
+        let old = now - 3_600_000_000_000;
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(&format!(
+            "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+             CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB, handle_id INTEGER, is_from_me INTEGER, cache_roomnames TEXT, date INTEGER, associated_message_type INTEGER, date_edited INTEGER, date_retracted INTEGER);
+             INSERT INTO handle VALUES (1, '+15551234567'), (2, '+15559990000');
+             INSERT INTO message VALUES (1, 'move it to 9', NULL, 1, 0, NULL, {now}, 0, {now}, 0);
+             INSERT INTO message VALUES (2, NULL, NULL, 1, 0, NULL, {now}, 0, 0, {now});
+             INSERT INTO message VALUES (3, 'untouched', NULL, 1, 0, NULL, {now}, 0, 0, 0);
+             INSERT INTO message VALUES (4, 'a stranger', NULL, 2, 0, NULL, {now}, 0, {now}, 0);
+             INSERT INTO message VALUES (5, 'in a group', NULL, 1, 0, 'chat123', {now}, 0, {now}, 0);
+             INSERT INTO message VALUES (6, 'ours', NULL, 1, 1, NULL, {now}, 0, {now}, 0);
+             INSERT INTO message VALUES (7, 'an hour ago', NULL, 1, 0, NULL, {old}, 0, {old}, 0);
+             INSERT INTO message VALUES (8, 'not read yet', NULL, 1, 0, NULL, {now}, 0, {now}, 0);"
+        ))
+        .unwrap();
+        let got = read_edits(&db, &["+15551234567".to_string()], 7);
+        let got: Vec<(i64, &str)> = got.iter().map(|e| (e.row, e.body.as_str())).collect();
+        // An edit carries the new words; an unsend carries none.
+        assert_eq!(got, vec![(1, "move it to 9"), (2, "")]);
+        // An older Messages with no edit columns just has none.
+        c.execute_batch("ALTER TABLE message DROP COLUMN date_edited;").unwrap();
+        assert!(read_edits(&db, &["+15551234567".to_string()], 7).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1766,7 +2163,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", l.local_addr().unwrap());
         let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![], chat: None }]));
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![], chat: None, ..Default::default() }]));
         let (b, ib) = (bodies.clone(), inbox.clone());
         std::thread::spawn(move || {
             for (n, s) in l.incoming().enumerate() {
@@ -1781,7 +2178,7 @@ mod tests {
                     0 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[],"starts":[],"nextPollSeconds":5}),
                     1 => {
                         // The person texts after texting was switched on.
-                        ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new(), files: vec![], chat: None });
+                        ib.lock().unwrap().push(Inbound { row: 11, body: "YES".into(), from: String::new(), files: vec![], chat: None, ..Default::default() });
                         json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[{"messageId":"00000000-0000-0000-0000-0000000000aa","title":"Fix the build","prompt":"Fix the failing build.","browser":true,"mode":"auto","kind":"make","model":"sonnet","folder":"beach-carousel","thread":"t_v1","continuePrompt":"Make it as v2.","billing":"subscription"}],"nextPollSeconds":5})
                     }
                     2 => json!({"ok":true,"enabled":true,"handle":"+15551234567","outbound":[{"id":"00000000-0000-0000-0000-000000000001","body":"Reply Desk: Posted 2 replies."}],"starts":[],"nextPollSeconds":5}),
@@ -1942,7 +2339,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("billable-texting-fast-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state = dir.join("texting.json");
-        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![], chat: None }]));
+        let inbox: Arc<Mutex<Vec<Inbound>>> = Arc::new(Mutex::new(vec![Inbound { row: 10, body: "old".into(), from: String::new(), files: vec![], chat: None, ..Default::default() }]));
         let (sent, taps): (Arc<Mutex<Vec<(String, String)>>>, Arc<Mutex<Vec<(i64, String)>>>) = Default::default();
         let files: Arc<Mutex<Vec<(String, String, Vec<u8>)>>> = Arc::default();
         let replies: Arc<Mutex<Vec<(i64, String)>>> = Arc::default();
@@ -1955,7 +2352,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(300));
         let texted = Instant::now();
-        inbox.lock().unwrap().push(Inbound { row: 11, body: "hey".into(), from: "+15550001111".into(), files: vec![], chat: None });
+        inbox.lock().unwrap().push(Inbound { row: 11, body: "hey".into(), from: "+15550001111".into(), files: vec![], chat: None, ..Default::default() });
         while !link.status().refused && began.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(20));
         }
