@@ -1,4 +1,5 @@
-//! Billable's data on every Mac signed in to the same FeedHQ account.
+//! Billable's data on every Mac and PC signed in to the same FeedHQ
+//! account ("Mac" below means either: they sync with each other the same way).
 //!
 //! The rules and the file work are in `billable_core::datasync`; this is
 //! the HTTP (`/api/billable/data`, with the phone connection's token) and
@@ -25,9 +26,13 @@ use serde_json::Value;
 
 use crate::{
     components::{toast_error, toast_success},
+    platform::COMPUTER,
     services::phone,
     store::{self, Store},
 };
+
+/// The other computer, when FeedHQ didn't say its name (a Mac or a PC).
+pub const OTHER_COMPUTER: &str = "your other computer";
 
 /// How often Billable checks for another Mac's changes.
 const CHECK_MS: i64 = 30_000;
@@ -349,7 +354,7 @@ fn act(cx: &mut App, origin: String, token: String, remote: RemoteState, local: 
             Some(CHECK_MS)
         }
         Step::Conflict { first_time } => {
-            let other = remote.as_ref().and_then(|r| r.device_label.clone()).unwrap_or_else(|| "your other Mac".into());
+            let other = remote.as_ref().and_then(|r| r.device_label.clone()).unwrap_or_else(|| OTHER_COMPUTER.into());
             let fresh = status().state != State::Conflict;
             set_status(cx, |s| {
                 s.state = State::Conflict;
@@ -358,7 +363,7 @@ fn act(cx: &mut App, origin: String, token: String, remote: RemoteState, local: 
                 s.message = None;
             });
             if fresh {
-                toast_error(format!("Billable changed on this Mac and on {other}. Choose which to keep in Settings."), cx);
+                toast_error(format!("Billable changed on this {COMPUTER} and on {other}. Choose which to keep in Settings."), cx);
             }
             Some(CHECK_MS)
         }
@@ -520,7 +525,7 @@ fn download(cx: &mut App, origin: String, token: String, version: u32, from: Opt
             let next = match result.and_then(|unpacked| bring_in(cx, unpacked, version)) {
                 Ok(()) => {
                     in_step(cx, Some(now_iso()));
-                    let from = from.unwrap_or_else(|| "your other Mac".into());
+                    let from = from.unwrap_or_else(|| OTHER_COMPUTER.into());
                     if first {
                         toast_success(format!("Your Billable data is here from {from}"), cx);
                     }
