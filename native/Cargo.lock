@@ -694,7 +694,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "billable"
-version = "2.13.0"
+version = "2.14.0"
 dependencies = [
  "allsorts",
  "anyhow",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "billable-agents"
-version = "2.13.0"
+version = "2.14.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -743,6 +743,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
+ "objc2-speech",
  "p256 0.13.2",
  "rusqlite",
  "serde",
@@ -757,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "billable-core"
-version = "2.13.0"
+version = "2.14.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5681,6 +5682,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "709fe137109bd1e8b5a99390f77a7d8b2961dafc1a1c5db8f2e60329ad6d895a"
 dependencies = [
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-speech"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9eb609f9d2a25e0f8b76954f3acaa58348ce2a91285fe867643b2224ac4d263"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]

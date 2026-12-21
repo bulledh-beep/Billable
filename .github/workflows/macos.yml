@@ -177,6 +177,11 @@ jobs:
           grep -qi "identifier \"com.billable.app\" and certificate leaf = H\"$SHA1\"" "$T/req1"
           scripts/smoke-test.sh release/Billable.app arm64
 
+      # Voice messages texted to FeedHQ are put into words by a second copy of
+      # the app, which must start, answer and quit without a window.
+      - name: The copy that listens to a voice message runs and quits
+        run: scripts/voice-check.sh release/Billable.app
+
   intel:
     name: Intel Mac (tests and screens)
     runs-on: macos-15-intel

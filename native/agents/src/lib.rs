@@ -33,6 +33,7 @@ pub mod texting;
 pub mod tools;
 pub mod util;
 pub mod vault;
+pub mod voice;
 
 pub use engine::{AgentsStatus, Engine, EngineConfig, FolderAnswer, FolderPicker, PickKind};
 pub use oauth::{CLIENT_ID, REDIRECT_URI};

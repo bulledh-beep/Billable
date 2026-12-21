@@ -214,8 +214,12 @@ pub struct Inbound {
     pub sent_at: Option<String>,
     /// What came with it that couldn't be passed on: (kind, why). Kinds:
     /// video, audio, pdf, image, sticker, location, contact, file. Whys:
-    /// unsupported, too_big, over_limit.
+    /// unsupported, too_big, over_limit; for a voice message this Mac
+    /// couldn't put into words also unheard, needs_permission, no_model.
     pub skipped: Vec<(String, String)>,
+    /// The words (or some of them) were spoken: a voice message this Mac
+    /// put into words, so names and numbers may be misheard.
+    pub voice: bool,
 }
 
 /// A text the person changed after sending it (Messages' Edit or Undo Send).
@@ -537,6 +541,9 @@ impl Run {
                     }
                     if !m.skipped.is_empty() {
                         item["skipped"] = json!(m.skipped.iter().map(|(kind, why)| json!({ "kind": kind, "why": why })).collect::<Vec<_>>());
+                    }
+                    if m.voice {
+                        item["voice"] = json!(true);
                     }
                     item
                 }).collect::<Vec<_>>(),
@@ -971,7 +978,7 @@ pub fn mark_after(after: Option<i64>, top: i64) -> i64 {
 
 /// Run a command, but not for ever: Messages showing a sheet or an alert
 /// can leave a script waiting, and nothing is read or sent while it does.
-fn run_limited(cmd: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
+pub(crate) fn run_limited(cmd: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let began = Instant::now();
@@ -1060,16 +1067,18 @@ pub struct MacMessages {
     waiting: HashMap<i64, Instant>,
     /// The row of the text `send` just sent.
     last_sent: Option<i64>,
+    /// Puts voice messages into words, on this Mac.
+    ears: crate::voice::Ears,
 }
 
 impl MacMessages {
     pub fn new() -> MacMessages {
         let home = crate::util::home_dir().unwrap_or_default();
-        MacMessages { db: home.join("Library/Messages/chat.db"), groups: false, waiting: HashMap::new(), last_sent: None }
+        MacMessages::at(home.join("Library/Messages/chat.db"))
     }
 
     pub fn at(db: PathBuf) -> MacMessages {
-        MacMessages { db, groups: false, waiting: HashMap::new(), last_sent: None }
+        MacMessages { db, groups: false, waiting: HashMap::new(), last_sent: None, ears: crate::voice::Ears::new() }
     }
 }
 
@@ -1241,7 +1250,15 @@ impl Messages for MacMessages {
         if let Some(mark) = after {
             self.waiting.retain(|row, _| *row > mark);
         }
-        read_chat_db_full(&self.db, handles, after, true, self.groups, Some(&mut self.waiting))
+        let MacMessages { db, groups, waiting, ears, .. } = self;
+        if !ears.on() {
+            return read_chat_db_full(db, handles, after, true, *groups, Some(waiting));
+        }
+        if after.is_some() {
+            ears.ask_once();
+        }
+        let mut hear = |path: &Path| ears.hear(path);
+        read_chat_db_heard(db, handles, after, true, *groups, Some(waiting), Some(&mut hear))
     }
 
     fn edits(&mut self, handles: &[String], after: i64) -> Vec<Edit> {
@@ -1739,7 +1756,19 @@ pub fn read_chat_db_opts(db: &Path, handles: &[String], after: Option<i64>, file
 /// A text whose file is still arriving holds back that person's later texts
 /// only. Other people's texts (words only) after it are passed on now, from
 /// beyond the mark; the caller keeps their rows so they aren't sent twice.
-pub fn read_chat_db_full(db: &Path, handles: &[String], after: Option<i64>, files: bool, groups: bool, mut waiting: Option<&mut HashMap<i64, Instant>>) -> Result<(Vec<Inbound>, i64), String> {
+pub fn read_chat_db_full(db: &Path, handles: &[String], after: Option<i64>, files: bool, groups: bool, waiting: Option<&mut HashMap<i64, Instant>>) -> Result<(Vec<Inbound>, i64), String> {
+    read_chat_db_heard(db, handles, after, files, groups, waiting, None)
+}
+
+/// What puts a voice message's recording into words (see `voice`).
+pub type Hear<'a> = &'a mut dyn FnMut(&Path) -> crate::voice::Heard;
+
+/// `read_chat_db_full`, and with `hear` a voice message comes as its words:
+/// Apple's own transcript when Messages has one, otherwise what `hear`
+/// makes of the recording. The words go in the text's body, marked `voice`.
+/// One that can't be put into words is still `skipped` as audio, with why.
+/// Without `hear` every voice message is skipped as unsupported.
+pub fn read_chat_db_heard(db: &Path, handles: &[String], after: Option<i64>, files: bool, groups: bool, mut waiting: Option<&mut HashMap<i64, Instant>>, mut hear: Option<Hear<'_>>) -> Result<(Vec<Inbound>, i64), String> {
     use rusqlite::{Connection, OpenFlags};
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|_| FULL_DISK.to_string())?;
     let top: i64 = conn.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM message", [], |r| r.get(0)).map_err(|e| {
@@ -1781,7 +1810,7 @@ pub fn read_chat_db_full(db: &Path, handles: &[String], after: Option<i64>, file
             continue;
         }
         let body = text.filter(|t| !t.trim().is_empty()).or_else(|| blob.as_deref().and_then(attributed_text)).unwrap_or_default();
-        let body = body.replace('\u{fffc}', "").trim().to_string();
+        let mut body = body.replace('\u{fffc}', "").trim().to_string();
         if stop_before.is_some() {
             // Beyond a text that's waiting for its file: someone else's plain words go
             // now; anything with a file, in a group, or from the same person waits.
@@ -1815,7 +1844,9 @@ pub fn read_chat_db_full(db: &Path, handles: &[String], after: Option<i64>, file
             }
             continue;
         }
-        let arriving = all.iter().any(|f| wanted(&f.mime) && !f.ready);
+        // A voice message that can be put into words is waited for like a picture.
+        let listening = hear.is_some();
+        let arriving = all.iter().any(|f| (wanted(&f.mime) || (listening && skipped_kind(f) == "audio")) && !f.ready);
         let still_time = match waiting.as_deref_mut() {
             Some(seen) => seen.entry(id).or_insert_with(Instant::now).elapsed().as_secs_f64() < FILE_WAIT_SECS,
             None => row_age(&conn, id).is_none_or(|age| age < FILE_WAIT_SECS),
@@ -1830,7 +1861,21 @@ pub fn read_chat_db_full(db: &Path, handles: &[String], after: Option<i64>, file
         let mut skipped: Vec<(String, String)> = Vec::new();
         let mut made: Vec<InboundFile> = Vec::new();
         let mut size = 0usize;
+        // Apple's own transcript, when Messages has put one on the text.
+        let mut apples = blob.as_deref().and_then(crate::voice::apple_transcript);
+        let mut spoken: Vec<String> = Vec::new();
         for f in &all {
+            if let (true, "audio", Some(hear), Some(path)) = (f.ready, skipped_kind(f), hear.as_deref_mut(), f.path.as_deref()) {
+                let heard = match apples.take() {
+                    Some(words) => crate::voice::Heard::Words(words),
+                    None => hear(path),
+                };
+                match heard {
+                    crate::voice::Heard::Words(words) => spoken.push(words),
+                    other => skipped.push(("audio".to_string(), other.why().to_string())),
+                }
+                continue;
+            }
             if !wanted(&f.mime) || !f.ready {
                 skipped.push((skipped_kind(f).to_string(), "unsupported".to_string()));
                 continue;
@@ -1850,9 +1895,17 @@ pub fn read_chat_db_full(db: &Path, handles: &[String], after: Option<i64>, file
         }
         batch += size;
         last = last.max(id);
+        // What was said goes after anything typed with it, as the text's words.
+        let voice = !spoken.is_empty();
+        for words in spoken {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(&words);
+        }
         if !body.is_empty() || !made.is_empty() || !skipped.is_empty() {
             let sent_at = row_sent_at(&conn, id);
-            out.push(Inbound { row: id, body, from, files: made, chat: None, sent_at, skipped });
+            out.push(Inbound { row: id, body, from, files: made, chat: None, sent_at, skipped, voice });
         }
     }
     let newest = match stop_before {
@@ -2045,7 +2098,7 @@ mod tests {
         let skipped = vec![("video".to_string(), "unsupported".to_string()), ("pdf".to_string(), "too_big".to_string())];
         let sent_at = got[0].sent_at.clone();
         assert!(sent_at.as_deref().is_some_and(|s| s.ends_with('Z') && s.len() == 20), "{sent_at:?}");
-        assert_eq!(got, vec![Inbound { row: 1, body: String::new(), from: "+15551234567".into(), files: vec![InboundFile { media_type: "application/pdf".into(), data }], chat: None, sent_at, skipped }]);
+        assert_eq!(got, vec![Inbound { row: 1, body: String::new(), from: "+15551234567".into(), files: vec![InboundFile { media_type: "application/pdf".into(), data }], chat: None, sent_at, skipped, voice: false }]);
         assert_eq!(newest, 1);
         // A quick look still sees it, without making files.
         assert!(read_chat_db_with(&db, &hs, Some(1), false).unwrap().0.len() == 1);
@@ -2065,6 +2118,81 @@ mod tests {
         .unwrap();
         let (got, _) = read_chat_db(&db, &hs, Some(2)).unwrap();
         assert_eq!((got[0].body.as_str(), got[0].files.len()), ("stuck", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_voice_message_comes_as_its_words() {
+        use crate::voice::Heard;
+        let dir = std::env::temp_dir().join(format!("billable-texting-voice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chat.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let now = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - 978_307_200) * 1_000_000_000;
+        for name in ["one.caf", "two.caf", "three.caf", "four.caf", "memo.m4a"] {
+            std::fs::write(dir.join(name), b"sound").unwrap();
+        }
+        c.execute_batch(&format!(
+            "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+             CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB, handle_id INTEGER, is_from_me INTEGER, cache_roomnames TEXT, date INTEGER);
+             CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, mime_type TEXT, transfer_name TEXT, transfer_state INTEGER);
+             CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+             INSERT INTO handle VALUES (1, '+15551234567');
+             INSERT INTO message VALUES (1, char(65532), NULL, 1, 0, NULL, {now});
+             INSERT INTO attachment VALUES (1, '{dir}/one.caf', NULL, 'Audio Message.caf', 5);
+             INSERT INTO message_attachment_join VALUES (1, 1);
+             INSERT INTO message VALUES (2, char(65532), NULL, 1, 0, NULL, {now});
+             INSERT INTO attachment VALUES (2, '{dir}/two.caf', 'audio/x-caf', 'Audio Message.caf', 5);
+             INSERT INTO message_attachment_join VALUES (2, 2);
+             INSERT INTO message VALUES (3, 'Notes from the call', NULL, 1, 0, NULL, {now});
+             INSERT INTO attachment VALUES (3, '{dir}/memo.m4a', 'audio/x-m4a', 'memo.m4a', 5);
+             INSERT INTO message_attachment_join VALUES (3, 3);
+             INSERT INTO message VALUES (4, NULL, ?1, 1, 0, NULL, {now});
+             INSERT INTO attachment VALUES (4, '{dir}/three.caf', NULL, 'Audio Message.caf', 5);
+             INSERT INTO message_attachment_join VALUES (4, 4);
+             INSERT INTO message VALUES (5, char(65532), NULL, 1, 0, NULL, {now});
+             INSERT INTO attachment VALUES (5, '{dir}/four.caf', NULL, 'Audio Message.caf', 1);
+             INSERT INTO message_attachment_join VALUES (5, 5);",
+            dir = dir.display(),
+        ).replace("?1", "x'040b73747265616d7479706564848408 4e53537472696e67 0194840 12b03efbfbc86 9284969614 494d417564696f5472616e736372697074696f6e 8692849696 0e 5468697320697320612074657374 86'".replace(' ', "").as_str()))
+        .unwrap();
+        let hs = vec!["+15551234567".to_string()];
+        let mut asked: Vec<String> = Vec::new();
+        let mut hear = |path: &Path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            asked.push(name.clone());
+            match name.as_str() {
+                "one.caf" => Heard::Words("Move the shoot to Thursday at ten.".into()),
+                "two.caf" => Heard::NotAllowed,
+                "memo.m4a" => Heard::Words("They want two reels and a story.".into()),
+                _ => Heard::Nothing,
+            }
+        };
+        let (got, newest) = read_chat_db_heard(&db, &hs, Some(0), true, false, None, Some(&mut hear)).unwrap();
+        let brief: Vec<(i64, &str, bool, Vec<(&str, &str)>)> = got.iter().map(|m| (m.row, m.body.as_str(), m.voice, m.skipped.iter().map(|(k, w)| (k.as_str(), w.as_str())).collect())).collect();
+        assert_eq!(
+            brief,
+            vec![
+                // What was said is the text.
+                (1, "Move the shoot to Thursday at ten.", true, vec![]),
+                // Not allowed to listen yet: still a voice message without words, and why.
+                (2, "", false, vec![("audio", "needs_permission")]),
+                // A recording sent with words: the words, then what was said.
+                (3, "Notes from the call\nThey want two reels and a story.", true, vec![]),
+                // Messages already had Apple's transcript, so nothing was listened to.
+                (4, "This is a test", true, vec![]),
+            ]
+        );
+        // The last one is still arriving, so it waits like a picture does.
+        assert_eq!(newest, 4);
+        assert_eq!(asked, vec!["one.caf", "two.caf", "memo.m4a"]);
+        // With nothing to listen with, a voice message is passed on as before.
+        let (got, newest) = read_chat_db(&db, &hs, Some(0)).unwrap();
+        assert_eq!(got.len(), 5);
+        assert!(got.iter().all(|m| !m.voice));
+        assert_eq!(got[0].skipped, vec![("audio".to_string(), "unsupported".to_string())]);
+        assert_eq!(newest, 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

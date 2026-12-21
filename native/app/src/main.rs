@@ -39,6 +39,12 @@ fn match_css_font_smoothing() {
 fn match_css_font_smoothing() {}
 
 fn main() {
+    // A second copy of Billable started only to put one voice message into
+    // words (see `billable_agents::voice`): it does that and quits, and no
+    // window opens.
+    if let Some(code) = billable_agents::voice::helper_exit(std::env::args_os()) {
+        std::process::exit(code);
+    }
     // Windows: a `billable://` link opens a second copy of the program; it
     // hands the link to the one already running and quits.
     #[cfg(windows)]
