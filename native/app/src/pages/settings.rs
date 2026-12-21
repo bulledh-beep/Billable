@@ -247,6 +247,8 @@ impl SettingsPage {
         }
         page.load_phone(cx);
         page.load_updater(cx);
+        // What FeedHQ offers for Add-ons' Install button.
+        cx.defer(|cx| crate::services::books::check_offer(false, cx));
         page
     }
 
@@ -444,6 +446,8 @@ impl SettingsPage {
     fn apply_phone(&mut self, reply: PhoneReply, cx: &mut Context<Self>) {
         if let Some(s) = reply.status {
             self.phone.status = Some(s);
+            // Connecting (or disconnecting) changes what Add-ons can install.
+            crate::services::books::check_offer(false, cx);
         }
         if let Some(a) = reply.activity {
             self.phone.activity = a;
@@ -1021,44 +1025,65 @@ impl SettingsPage {
     /// Add-ons: extra parts of Billable installed from a file. Books (the
     /// company's books) is the only one so far.
     fn addons_section(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        use crate::services::books::OfferState;
+        use billable_core::books::Answer;
+
         let v = crate::services::books::view();
         let busy = v.busy.is_some();
         let state = |title: String, detail: String| {
             div().flex().flex_col().min_w_0().child(text(title, 13.0, 600, t.fg).line_height(px(19.5))).child(text(detail, 12.0, 500, t.fg3).line_height(px(16.)))
         };
+        let buttons = || div().ml_auto().flex().flex_none().gap(r(2.));
+        let install = |id: &'static str, label: String| Button::primary(id, label).disabled(busy).on_click(|_, _, cx| crate::services::books::install_from_feedhq(cx));
+        let try_again = || Button::ghost("addon-books-retry", "Try again").disabled(busy).on_click(|_, _, cx| crate::services::books::check_offer(true, cx));
         let content = match &v.installed {
             Some(installed) => {
                 let when = DateTime::parse_from_rfc3339(&installed.installed_at).map(|d| d.with_timezone(&Local).format("%b %-d, %Y").to_string()).unwrap_or_default();
-                let detail = match v.busy {
-                    Some(b) => b.to_string(),
-                    None => format!("Installed {when}"),
+                let update = v.newer_offer();
+                let detail = match (v.busy, update) {
+                    (Some(b), _) => b.to_string(),
+                    (None, Some(o)) => format!("Installed {when}. Version {} is ready on FeedHQ.", o.version),
+                    (None, None) => format!("Installed {when}"),
                 };
+                let mut row = buttons();
+                if let Some(o) = update {
+                    row = row.child(install("addon-books-update", format!("Update to {}", o.version)));
+                }
                 div()
                     .flex()
                     .items_center()
                     .gap(r(3.))
                     .child(state(format!("Version {}", installed.version), detail))
                     .child(
-                        div()
-                            .ml_auto()
-                            .flex()
-                            .flex_none()
-                            .gap(r(2.))
-                            .child(Button::secondary("addon-books-replace", "Replace from file…").disabled(busy).on_click(|_, _, cx| choose_addon_file(cx)))
+                        row.child(Button::secondary("addon-books-replace", "Replace from file…").disabled(busy).on_click(|_, _, cx| choose_addon_file(cx)))
                             .child(Button::ghost("addon-books-remove", "Remove").disabled(busy).on_click(cx.listener(|p, _, _, cx| {
                                 p.remove_books_open = true;
                                 cx.notify();
                             }))),
                     )
             }
-            None => div()
-                .flex()
-                .items_center()
-                .gap(r(3.))
-                .child(state("Not installed".into(), v.busy.map(str::to_string).unwrap_or_else(|| "Choose the tally-books file from the Books add-on download.".into())))
-                .child(div().ml_auto().flex_none().child(Button::secondary("addon-books-install", "Install from file…").disabled(busy).on_click(|_, _, cx| choose_addon_file(cx)))),
+            None => {
+                let from_file = |label: &'static str| Button::secondary("addon-books-install-file", label).disabled(busy).on_click(|_, _, cx| choose_addon_file(cx));
+                let (detail, row) = match &v.offer {
+                    OfferState::Answered(Answer::Offer(o)) if o.runs_here() => {
+                        (format!("Version {} is ready to install from FeedHQ.", o.version), buttons().child(install("addon-books-install", "Install".into())).child(from_file("From file…")))
+                    }
+                    OfferState::Answered(Answer::Offer(_)) => ("This Books needs a newer Billable. Update Billable first.".into(), buttons().child(from_file("Install from file…"))),
+                    OfferState::Unknown | OfferState::Asking => ("Looking for Books on FeedHQ…".into(), buttons().child(from_file("Install from file…"))),
+                    OfferState::NotConnected => (
+                        "Connect FeedHQ under \u{201c}Billable on your phone\u{201d} to install it with one tap, or choose the tally-books file.".into(),
+                        buttons().child(from_file("Install from file…")),
+                    ),
+                    OfferState::Answered(Answer::NotAllowed(message)) => (message.clone(), buttons().child(from_file("Install from file…"))),
+                    OfferState::Answered(Answer::Unavailable | Answer::Refused) => {
+                        ("Books isn\u{2019}t on FeedHQ for this computer yet. Choose the tally-books file instead.".into(), buttons().child(from_file("Install from file…")))
+                    }
+                    OfferState::Answered(Answer::Failed(message)) => (message.clone(), buttons().child(try_again()).child(from_file("Install from file…"))),
+                };
+                div().flex().items_center().gap(r(3.)).child(state("Not installed".into(), v.busy.map(str::to_string).unwrap_or(detail))).child(row)
+            }
         };
-        section(t, "Add-ons", Some("Extra parts of Billable that you install from a file. They update separately from Billable."), vec![srow(
+        section(t, "Add-ons", Some("Extra parts of Billable, installed with one tap from FeedHQ. They update separately from Billable."), vec![srow(
             "Books",
             Some("The company's books, kept in a company file apart from your profiles. Removing Books never touches a company file.".into()),
             content,

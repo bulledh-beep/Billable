@@ -32,7 +32,7 @@ const STAGING: &str = if cfg!(windows) { "tally-books-new.exe" } else { "tally-b
 const META: &str = "addon.json";
 
 /// A file bigger than this isn't the add-on (it's a few megabytes).
-const MAX_SIZE: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_SIZE: u64 = 256 * 1024 * 1024;
 
 /// What's installed, from `addon.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,21 +119,31 @@ impl BooksAddon {
         Engine::spawn(&self.program()).map_err(AddonError::Engine)
     }
 
-    /// Installs (or replaces) the add-on from `source`. Any running copy of
-    /// the add-on must be stopped first ([`Engine::shut_down`]).
+    /// Installs (or replaces) the add-on from `source`, a file the person
+    /// chose. Any running copy of the add-on must be stopped first
+    /// ([`Engine::shut_down`]).
     pub fn install(&self, source: &Path, now: DateTime<Utc>) -> Result<Installed, AddonError> {
         let size = fs::metadata(source).map_err(AddonError::Read)?.len();
         if size > MAX_SIZE {
             return Err(AddonError::NotAProgram);
         }
         let bytes = fs::read(source).map_err(AddonError::Read)?;
-        if !looks_like_program(&bytes) {
+        self.install_program(&bytes, now)
+    }
+
+    /// Installs (or replaces) the add-on from the program's bytes, such as a
+    /// download already checked against what FeedHQ offered
+    /// ([`super::download::unpack`]). The same checks as a chosen file: it
+    /// has to look like a program and introduce itself as the add-on. Any
+    /// running copy must be stopped first.
+    pub fn install_program(&self, bytes: &[u8], now: DateTime<Utc>) -> Result<Installed, AddonError> {
+        if bytes.len() as u64 > MAX_SIZE || !looks_like_program(bytes) {
             return Err(AddonError::NotAProgram);
         }
         fs::create_dir_all(&self.dir).map_err(AddonError::Write)?;
         let staging = self.dir.join(STAGING);
         let _ = fs::remove_file(&staging);
-        write_program(&staging, &bytes).map_err(AddonError::Write)?;
+        write_program(&staging, bytes).map_err(AddonError::Write)?;
         // Run the new copy once: it has to say it's the Books add-on.
         let hello = match Engine::spawn(&staging) {
             Ok(engine) => {
@@ -157,7 +167,7 @@ impl BooksAddon {
             version: hello.version,
             protocol: hello.protocol,
             schema: hello.schema,
-            sha256: sha256_hex(&bytes),
+            sha256: sha256_hex(bytes),
             size: bytes.len() as u64,
             installed_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
         };
@@ -215,7 +225,7 @@ fn write_program(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -298,12 +308,18 @@ mod tests {
             assert_eq!(installed.schema, 8);
             assert_eq!(installed.installed_at, "2026-12-22T02:00:00Z");
             assert_eq!(installed.sha256, sha256_hex(&fs::read(&source).unwrap()));
-            assert_eq!(addon.installed(), Some(installed));
+            assert_eq!(addon.installed(), Some(installed.clone()));
             assert!(!addon.dir().join(STAGING).exists());
             {
                 use std::os::unix::fs::PermissionsExt;
                 assert_eq!(fs::metadata(addon.program()).unwrap().permissions().mode() & 0o777, 0o755);
             }
+
+            // The Install button hands over the downloaded bytes instead.
+            let again = addon.install_program(&fs::read(&source).unwrap(), now).unwrap();
+            assert_eq!(again.sha256, installed.sha256);
+            assert!(matches!(addon.install_program(b"name,amount\n", now), Err(AddonError::NotAProgram)));
+            assert_eq!(addon.installed(), Some(again));
 
             let mut engine = addon.start().unwrap();
             assert_eq!(engine.hello().name, "tally-books");
