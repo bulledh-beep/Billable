@@ -1,7 +1,7 @@
 //! Settings.tsx (+ SettingsLayout.tsx, ThemeToggle.tsx and
 //! PhoneSyncSettings.tsx): business details, invoice numbering and payment
 //! methods, rates and rounding, FeedHQ, the phone connection,
-//! appearance, updates, and backups of the open profile.
+//! appearance, updates, add-ons (Books), and backups of the open profile.
 //!
 //! The phone-sync and updater services aren't in the native build yet. The
 //! page reaches them only through `phone_service` and `update_service` at
@@ -126,6 +126,8 @@ pub struct SettingsPage {
     rounding: String,
     content_hq_url: Entity<InputState>,
     import_open: bool,
+    /// "Remove Books?" is showing.
+    remove_books_open: bool,
     phone: PhoneUi,
     updater: UpdaterUi,
     _tick: Task<()>,
@@ -233,6 +235,7 @@ impl SettingsPage {
             rounding: loaded.time_rounding().to_string(),
             content_hq_url,
             import_open: false,
+            remove_books_open: false,
             phone: PhoneUi { status: None, activity: vec![], login: None, confirm_off: false },
             updater: UpdaterUi { status: None, checking: false, download: DownloadState::Idle, progress: None, can_install: false, notes_open: false },
             _tick: tick,
@@ -875,6 +878,9 @@ impl Render for SettingsPage {
         // Updates
         block = block.child(self.updates_section(&t, cx));
 
+        // Add-ons
+        block = block.child(self.addons_section(&t, cx));
+
         // Data
         block = block.child(section(&t, "Data", Some("Backups cover the profile you're in now."), vec![
             srow(
@@ -916,6 +922,24 @@ impl Render for SettingsPage {
                 move |_, cx| {
                     let _ = b.update(cx, |p, cx| {
                         p.import_open = false;
+                        cx.notify();
+                    });
+                },
+                cx,
+            ));
+        }
+        if self.remove_books_open {
+            let b = cx.weak_entity();
+            page = page.child(confirm_dialog(
+                "remove-books",
+                "Remove Books?",
+                "Billable stops showing Books on this computer. Company files aren’t touched: they stay where you saved them, and installing Books again opens them as before.",
+                "Remove Books",
+                true,
+                |_, cx| crate::services::books::remove(cx),
+                move |_, cx| {
+                    let _ = b.update(cx, |p, cx| {
+                        p.remove_books_open = false;
                         cx.notify();
                     });
                 },
@@ -982,7 +1006,65 @@ fn theme_toggle(t: &Theme, current: &str) -> Div {
     track
 }
 
+/// Asks for the Books add-on's program file and installs it.
+fn choose_addon_file(cx: &mut App) {
+    let chosen = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = chosen.await else { return };
+        let Some(path) = paths.into_iter().next() else { return };
+        cx.update(|cx| crate::services::books::install(path, cx));
+    })
+    .detach();
+}
+
 impl SettingsPage {
+    /// Add-ons: extra parts of Billable installed from a file. Books (the
+    /// company's books) is the only one so far.
+    fn addons_section(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let v = crate::services::books::view();
+        let busy = v.busy.is_some();
+        let state = |title: String, detail: String| {
+            div().flex().flex_col().min_w_0().child(text(title, 13.0, 600, t.fg).line_height(px(19.5))).child(text(detail, 12.0, 500, t.fg3).line_height(px(16.)))
+        };
+        let content = match &v.installed {
+            Some(installed) => {
+                let when = DateTime::parse_from_rfc3339(&installed.installed_at).map(|d| d.with_timezone(&Local).format("%b %-d, %Y").to_string()).unwrap_or_default();
+                let detail = match v.busy {
+                    Some(b) => b.to_string(),
+                    None => format!("Installed {when}"),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(r(3.))
+                    .child(state(format!("Version {}", installed.version), detail))
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .flex_none()
+                            .gap(r(2.))
+                            .child(Button::secondary("addon-books-replace", "Replace from file…").disabled(busy).on_click(|_, _, cx| choose_addon_file(cx)))
+                            .child(Button::ghost("addon-books-remove", "Remove").disabled(busy).on_click(cx.listener(|p, _, _, cx| {
+                                p.remove_books_open = true;
+                                cx.notify();
+                            }))),
+                    )
+            }
+            None => div()
+                .flex()
+                .items_center()
+                .gap(r(3.))
+                .child(state("Not installed".into(), v.busy.map(str::to_string).unwrap_or_else(|| "Choose the tally-books file from the Books add-on download.".into())))
+                .child(div().ml_auto().flex_none().child(Button::secondary("addon-books-install", "Install from file…").disabled(busy).on_click(|_, _, cx| choose_addon_file(cx)))),
+        };
+        section(t, "Add-ons", Some("Extra parts of Billable that you install from a file. They update separately from Billable."), vec![srow(
+            "Books",
+            Some("The company's books, kept in a company file apart from your profiles. Removing Books never touches a company file.".into()),
+            content,
+        )])
+    }
+
     /// PhoneSyncSettings.tsx (hidden until the status has loaded).
     fn phone_section(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
         let status = self.phone.status.clone()?;

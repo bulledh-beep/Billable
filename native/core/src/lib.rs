@@ -5,6 +5,8 @@
 //! - [`Profiles`]: `profiles.json` and the per-profile folders (`profiles.ts`).
 //! - [`TimerManager`]: start/stop/pause/resume rules (`timer-manager.ts`).
 //! - [`Clock`]: "now", fixed in tests.
+//! - [`books`]: the Books add-on (installed from Settings → Add-ons), which
+//!   keeps the company's books in a company file of its own.
 //!
 //! Typical start-up, mirroring `main.ts`:
 //!
@@ -17,6 +19,7 @@
 //! # anyhow::Ok(())
 //! ```
 
+pub mod books;
 pub mod csv;
 pub mod datasync;
 pub mod db;

@@ -17,6 +17,8 @@ pub enum Route {
     Commissions,
     TaxOverview,
     TaxSettings,
+    /// The Books add-on's screen (shown in the sidebar once it's installed).
+    Books,
     Settings,
     Content,
 }
@@ -33,6 +35,7 @@ pub enum Section {
     Commissions,
     TaxOverview,
     TaxSettings,
+    Books,
     Settings,
     Content,
 }
@@ -69,6 +72,7 @@ impl Route {
             ["commissions"] => Route::Commissions,
             ["tax-overview"] => Route::TaxOverview,
             ["tax-settings"] => Route::TaxSettings,
+            ["books"] => Route::Books,
             ["settings"] => Route::Settings,
             ["content"] => Route::Content,
             _ => Route::Dashboard,
@@ -106,6 +110,7 @@ impl Route {
             Route::Commissions => "/commissions".into(),
             Route::TaxOverview => "/tax-overview".into(),
             Route::TaxSettings => "/tax-settings".into(),
+            Route::Books => "/books".into(),
             Route::Settings => "/settings".into(),
             Route::Content => "/content".into(),
         }
@@ -122,6 +127,7 @@ impl Route {
             Route::Commissions => Section::Commissions,
             Route::TaxOverview => Section::TaxOverview,
             Route::TaxSettings => Section::TaxSettings,
+            Route::Books => Section::Books,
             Route::Settings => Section::Settings,
             Route::Content => Section::Content,
         }
@@ -147,6 +153,7 @@ mod tests {
             "/invoices/new?client_id=3",
             "/invoices/new?project_ids=1,2",
             "/tax-overview",
+            "/books",
         ] {
             assert_eq!(Route::parse(p).path(), p);
         }

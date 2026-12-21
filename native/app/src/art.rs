@@ -51,6 +51,8 @@ pub enum Icon {
     Commissions,
     Tax,
     Receipt,
+    /// The Books add-on: a ledger with a bookmark.
+    Books,
     Settings,
     Send,
     Alert,
@@ -219,6 +221,7 @@ fn icon_body(icon: Icon) -> String {
             format!(r#"<rect x="6" y="3" width="20" height="26" rx="4" fill="{PURPLE}"/><path d="M6 25h20v.5a3.5 3.5 0 0 1-3.5 3.5h-13A3.5 3.5 0 0 1 6 25.5z" fill="{PURPLE_DEEP}"/><rect x="9.5" y="6.5" width="13" height="6" rx="1.8" fill="{WHITE}"/>{keys}"#)
         }
         Icon::Receipt => format!(r#"<path d="M7 4.5A1.5 1.5 0 0 1 8.5 3h15A1.5 1.5 0 0 1 25 4.5V28l-3-2-3 2-3-2-3 2-3-2-3 2z" fill="{BLUE_LIGHT}"/><rect x="10.5" y="8" width="11" height="2.6" rx="1.3" fill="{BLUE_DEEP}"/><rect x="10.5" y="13" width="7" height="2.6" rx="1.3" fill="{BLUE}"/><rect x="10.5" y="18" width="9" height="2.6" rx="1.3" fill="{BLUE}"/>"#),
+        Icon::Books => format!(r#"<rect x="5" y="3" width="22" height="26" rx="3.5" fill="{BLUE_DEEP}"/><rect x="8.5" y="22.5" width="17" height="4" rx="1.5" fill="{BLUE_LIGHT}"/><rect x="5" y="3" width="22" height="20.5" rx="3.5" fill="{BLUE}"/><rect x="5" y="3" width="4.5" height="26" rx="2.25" fill="{BLUE_DEEP}"/><rect x="12.5" y="8" width="7" height="2.6" rx="1.3" fill="{BLUE_LIGHT}"/><rect x="12.5" y="12.5" width="5" height="2.6" rx="1.3" fill="{BLUE_LIGHT}"/><path d="M20.5 3h4v9.5l-2-1.6-2 1.6z" fill="{ORANGE}"/>"#),
         Icon::Settings => {
             let teeth: String = (0..8).map(|i| format!(r#"<rect x="13.5" y="2.5" width="5" height="7" rx="1.8" fill="{GREY}" transform="rotate({} 16 16)"/>"#, i * 45)).collect();
             format!(r#"{teeth}<circle cx="16" cy="16" r="10" fill="{GREY}"/><path d="M26 16a10 10 0 0 1-18.7 5 10.4 10.4 0 0 0 18.7-5z" fill="{GREY_DEEP}"/><circle cx="16" cy="16" r="4.2" fill="{WHITE}"/>"#)

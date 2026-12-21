@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod auto_update;
+pub mod books;
 pub mod datasync;
 pub mod updater;
 pub mod phone;

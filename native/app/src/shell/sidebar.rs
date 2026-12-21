@@ -47,6 +47,14 @@ fn business_items() -> Vec<NavItem> {
     ]
 }
 
+/// The "Company" group: only once the Books add-on is installed.
+fn company_items() -> Vec<NavItem> {
+    if !crate::services::books::installed() {
+        return vec![];
+    }
+    vec![NavItem { section: Section::Books, route: Route::Books, icon: Icon::Books, label: "Books" }]
+}
+
 const ROW: f32 = 38.0;
 /// space-y-0.5 between rows
 const GAP: f32 = 1.625;
@@ -59,7 +67,11 @@ fn pill_top(section: Section) -> Option<f32> {
         return Some(i as f32 * (ROW + GAP));
     }
     let base = 6.0 * ROW + 5.0 * GAP + HEADING;
-    business_items().iter().position(|n| n.section == section).map(|i| base + i as f32 * (ROW + GAP))
+    if let Some(i) = business_items().iter().position(|n| n.section == section) {
+        return Some(base + i as f32 * (ROW + GAP));
+    }
+    let base = base + 3.0 * ROW + 2.0 * GAP + HEADING;
+    company_items().iter().position(|n| n.section == section).map(|i| base + i as f32 * (ROW + GAP))
 }
 
 thread_local! {
@@ -179,8 +191,9 @@ pub fn render(section: Section, profile_view: AnyElement, window: &mut Window, c
     let content_icon = super::app::glide::icon(super::app::glide::SuiteApp::Content, 18.0, cx).into_any_element();
     let g = cx.global_mut::<Gallery>();
 
-    // Two `space-y-0.5` groups with the "Business" heading between them (no
-    // gaps around the heading), and the active pill sliding over both.
+    // `space-y-0.5` groups with the "Business" (and, once Books is installed,
+    // "Company") heading between them (no gaps around the headings), and the
+    // active pill sliding over them all.
     let mut nav = div().relative().flex().flex_col();
     if let Some(p) = pill(&t, section) {
         nav = nav.child(p);
@@ -198,6 +211,14 @@ pub fn render(section: Section, profile_view: AnyElement, window: &mut Window, c
         .child(top)
         .child(text("Business", 12.0, 600, t.fg4).px(r(2.5)).mt(r(5.)).mb(r(1.)).line_height(px(18.)))
         .child(business);
+    let company = company_items();
+    if !company.is_empty() {
+        let mut group = div().flex().flex_col().gap(px(GAP));
+        for item in company {
+            group = group.child(nav_row(&t, g, &item, item.section == section, 0));
+        }
+        nav = nav.child(text("Company", 12.0, 600, t.fg4).px(r(2.5)).mt(r(5.)).mb(r(1.)).line_height(px(18.))).child(group);
+    }
 
     let settings = NavItem { section: Section::Settings, route: Route::Settings, icon: Icon::Settings, label: "Settings" };
     let settings_active = section == Section::Settings;

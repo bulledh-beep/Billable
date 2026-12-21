@@ -83,6 +83,7 @@ fn main() {
         platform::init(cx);
         #[cfg(windows)]
         platform::windows::listen_for_links(cx);
+        services::books::start(cx);
         services::phone::start(cx);
         services::agents::start(cx);
         services::datasync::start(cx);

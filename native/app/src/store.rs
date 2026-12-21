@@ -35,6 +35,10 @@ pub struct Prefs {
     /// Install updates automatically (services::auto_update). This Mac's own.
     #[serde(default)]
     pub auto_update: Option<bool>,
+    /// The company file Books had open last (services::books). This
+    /// computer's own; never synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub books_company_file: Option<String>,
 }
 
 /// The timer as the toolbar sees it: one running entry, or one paused.
@@ -239,6 +243,7 @@ fn electron_prefs(dir: &std::path::Path) -> Prefs {
         update_dismissed: get("update.dismissed"),
         line_style: get("lineStyle"),
         auto_update: None,
+        books_company_file: None,
     }
 }
 
