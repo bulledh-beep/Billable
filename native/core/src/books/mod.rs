@@ -9,15 +9,18 @@
 //! from the add-on, in whole cents.
 //!
 //! - [`addon`]: installing, checking and removing the add-on program.
+//! - [`download`]: getting it from FeedHQ for the Install button.
 //! - [`engine`]: running it and asking it things (protocol 1).
 //!
 //! Nothing from a Billable profile goes to the add-on, and data sync between
 //! Macs doesn't carry the add-on or any company file.
 
 pub mod addon;
+pub mod download;
 pub mod engine;
 
 pub use addon::{AddonError, BooksAddon, Installed};
+pub use download::{Answer, DownloadError, Offer, Platform};
 pub use engine::{CompanySummary, Engine, EngineError, FiscalYear, Hello, TrialBalance, TrialBalanceRow, PROTOCOL};
 
 /// Whole cents as dollars for the screen: `105000` → `"$1,050.00"`,
