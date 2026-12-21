@@ -1,6 +1,7 @@
 //! The screens, one module per React page in src/renderer/pages.
 
 pub mod billing;
+pub mod books;
 pub mod client_detail;
 pub mod clients;
 pub mod commissions;
@@ -39,6 +40,7 @@ pub fn open(route: &Route, window: &mut Window, cx: &mut App) -> Box<dyn PageHan
         Route::TaxOverview => Box::new(cx.new(|cx| tax_overview::TaxOverviewPage::new(window, cx))),
         Route::TaxSettings => Box::new(cx.new(|cx| tax_settings::TaxSettingsPage::new(window, cx))),
         Route::Commissions => Box::new(cx.new(|cx| commissions::CommissionsPage::new(window, cx))),
+        Route::Books => Box::new(cx.new(|cx| books::BooksPage::new(window, cx))),
         Route::Settings => Box::new(cx.new(|cx| settings::SettingsPage::new(window, cx))),
         Route::Content => Box::new(cx.new(|_| placeholder::Placeholder::new(Route::Content))),
     }
