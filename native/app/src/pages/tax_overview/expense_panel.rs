@@ -385,7 +385,7 @@ impl Render for ExpensePanel {
         let panel = div()
             .id("expense-panel")
             .absolute()
-            .top_0()
+            .top(crate::shell::caption::panel_top(window))
             .bottom_0()
             .right(px(-x))
             .w(px(400.))

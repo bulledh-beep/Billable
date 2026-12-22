@@ -30,27 +30,27 @@ pub enum FormEvent {
     Closed,
 }
 
-fn typed(state: &Entity<InputState>, cx: &App) -> String {
+pub(super) fn typed(state: &Entity<InputState>, cx: &App) -> String {
     state.read(cx).value().trim().to_string()
 }
 
-fn field(t: &Theme, name: &'static str, control: impl IntoElement) -> gpui::Div {
+pub(super) fn field(t: &Theme, name: &'static str, control: impl IntoElement) -> gpui::Div {
     div().flex_1().min_w_0().child(label(t, name)).child(control)
 }
 
-fn row() -> gpui::Div {
+pub(super) fn row() -> gpui::Div {
     div().flex().gap(r(3.))
 }
 
 /// What the add-on said is wrong, under the fields.
-fn problem(t: &Theme, error: &Option<String>) -> Option<AnyElement> {
+pub(super) fn problem(t: &Theme, error: &Option<String>) -> Option<AnyElement> {
     error.as_ref().map(|e| text(e.clone(), 13.0, 600, t.red).line_height(px(18.)).into_any_element())
 }
 
-type Choices = Vec<(u32, SharedString)>;
+pub(super) type Choices = Vec<(u32, SharedString)>;
 
 /// The accounts to choose from, in groups, the likeliest group first.
-fn choices(ledger: &Ledger, first: SharedString, groups: &[Group], keep: impl Fn(&billable_core::books::ledger::LedgerAccount) -> bool) -> Choices {
+pub(super) fn choices(ledger: &Ledger, first: SharedString, groups: &[Group], keep: impl Fn(&billable_core::books::ledger::LedgerAccount) -> bool) -> Choices {
     let mut out = vec![(0, first)];
     for group in groups {
         out.extend(ledger.accounts.iter().filter(|a| a.postable && a.group == *group && keep(a)).map(|a| (a.number, a.label().into())));
@@ -59,7 +59,7 @@ fn choices(ledger: &Ledger, first: SharedString, groups: &[Group], keep: impl Fn
 }
 
 /// A day up to today.
-fn day_input<T: 'static>(day: NaiveDate, cx: &mut Context<T>, on_change: impl Fn(&mut T, Option<NaiveDate>, &mut Context<T>) + 'static) -> (Entity<DateInput>, Subscription) {
+pub(super) fn day_input<T: 'static>(day: NaiveDate, cx: &mut Context<T>, on_change: impl Fn(&mut T, Option<NaiveDate>, &mut Context<T>) + 'static) -> (Entity<DateInput>, Subscription) {
     let input = cx.new(|cx| {
         let mut d = DateInput::date(Some(day), cx);
         d.set_max(Some(Local::now().date_naive()));
@@ -254,7 +254,7 @@ fn send<M: 'static>(correcting: Option<i64>, form: EntryForm, reason: String, id
 }
 
 /// Closes the form when it worked; otherwise shows why it didn't.
-fn finish<T, M: EventEmitter<FormEvent>>(answer: Result<T, String>, done: &'static str, error: &mut Option<String>, cx: &mut Context<M>) {
+pub(super) fn finish<T, M: EventEmitter<FormEvent>>(answer: Result<T, String>, done: &'static str, error: &mut Option<String>, cx: &mut Context<M>) {
     match answer {
         Ok(_) => cx.emit(FormEvent::Done(done.into())),
         Err(e) => {
