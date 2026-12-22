@@ -345,12 +345,13 @@ impl State {
             }
         }
         let removed = self.store.delete_items_from(thread, &first.id).map_err(store_err)?;
-        for agent in [claude::AGENT_ID, codex::AGENT_ID] {
+        for agent in [claude::AGENT_ID, codex::AGENT_ID, crate::antigravity::AGENT_ID] {
             let _ = self.store.clear_session(thread, agent);
         }
         if let Some(mut run) = self.claude.remove(thread) {
             run.session.stop();
         }
+        self.drop_agy(thread);
         if let Some(c) = self.codex.as_mut() {
             c.loaded.remove(thread);
         }
