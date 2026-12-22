@@ -8,13 +8,13 @@
 //! the engine thread, nowhere else.
 
 use std::{
-    io::BufReader,
-    net::{TcpListener, TcpStream},
+    io::{BufReader, Read as _},
+    net::{Shutdown, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{json, Value};
@@ -88,16 +88,15 @@ impl Drop for Relay {
 
 fn serve(conn: TcpStream, auth: &FeedhqAuth, path: &str, stopping: &AtomicBool, orchestrate: Option<&Orchestrate>) {
     let _ = conn.set_read_timeout(Some(Duration::from_secs(300)));
-    let Ok(read_half) = conn.try_clone() else { return };
-    let mut reader = BufReader::new(read_half);
-    let mut writer = conn;
+    let mut reader = BufReader::new(&conn);
+    let mut writer = &conn;
     loop {
         let req = match read_request(&mut reader) {
             Ok(Some(r)) => r,
             Ok(None) => return,
             Err(_) => {
                 let _ = write_response(&mut writer, 400, &[], b"", false);
-                return;
+                return finish(&conn);
             }
         };
         if stopping.load(Ordering::SeqCst) {
@@ -106,10 +105,26 @@ fn serve(conn: TcpStream, auth: &FeedhqAuth, path: &str, stopping: &AtomicBool, 
         let keep = req.keep_alive();
         let (status, headers, body) = answer(&req, auth, path, orchestrate);
         let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        if write_response(&mut writer, status, &headers, &body, keep).is_err() || !keep {
+        if write_response(&mut writer, status, &headers, &body, keep).is_err() {
             return;
         }
+        if !keep {
+            return finish(&conn);
+        }
     }
+}
+
+/// Close after an answer without cutting it off: say we're done, then wait
+/// (briefly) for the agent to hang up. Closing at once, or with some of the
+/// request unread, can reset the connection, and on Windows a reset throws
+/// away an answer the agent hasn't read yet.
+fn finish(conn: &TcpStream) {
+    let _ = conn.shutdown(Shutdown::Write);
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut rest = conn;
+    let mut buf = [0u8; 8192];
+    while Instant::now() < until && matches!(rest.read(&mut buf), Ok(n) if n > 0) {}
 }
 
 type Answer = (u16, Vec<(String, String)>, Vec<u8>);
@@ -191,7 +206,7 @@ fn forward(req: &HttpRequest, origin: &str, token: &str) -> Result<Answer, Strin
 mod tests {
     use super::*;
     use crate::secrets::{refresh_account, MemorySecrets, SecretStore};
-    use std::{io::{Read, Write}, sync::Mutex};
+    use std::{io::Write, sync::Mutex};
 
     /// A fake FeedHQ: the token endpoint hands out fhq_at_1, fhq_at_2…; the
     /// MCP endpoint answers 401 to `fhq_at_1` and echoes the request
@@ -274,6 +289,20 @@ mod tests {
         // No orchestrator server without the engine's hook
         assert_eq!(call(&relay.orchestrate_url("t_1"), "POST", None, "{}", "").0, 404);
         relay.stop();
+    }
+
+    #[test]
+    fn an_answer_arrives_even_when_the_request_isnt_read_to_the_end() {
+        let auth = Arc::new(FeedhqAuth::new("http://127.0.0.1:9", Arc::new(MemorySecrets::default())));
+        let relay = Relay::start(auth, None).unwrap();
+        // A bad length is refused before the body is read.
+        let mut s = TcpStream::connect(relay.addr).unwrap();
+        s.write_all(b"POST /x HTTP/1.1\r\nContent-Length: nope\r\n\r\n").unwrap();
+        s.write_all(&[b'x'; 64 * 1024]).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 400 "), "{out}");
     }
 
     #[test]
