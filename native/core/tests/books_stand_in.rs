@@ -6,7 +6,7 @@
 
 use std::{fs, path::Path, process::Command};
 
-use billable_core::books::BooksAddon;
+use billable_core::books::{files::ReadFiles, BooksAddon};
 
 #[test]
 fn the_stand_in_addon_speaks_protocol_1() {
@@ -47,6 +47,9 @@ fn the_stand_in_addon_speaks_protocol_1() {
     let income = engine.income_statement().unwrap();
     assert_eq!(income.net_income_cents, income.total_revenue_cents - income.total_expense_cents);
     assert!(engine.balance_sheet().unwrap().balanced);
+    let bank = engine.bank_lines(None).unwrap();
+    assert_eq!(bank.lines.len() as u64, bank.total);
+    assert!(matches!(engine.read_files(&[], None).unwrap(), ReadFiles::Books(b) if b.accounts.iter().any(|a| a.guessed)));
     engine.close().unwrap();
     engine.shut_down();
     fs::remove_dir_all(&work).unwrap();

@@ -16,7 +16,7 @@ answer() { tr -d '\n' > "$ANSWERS/$1.json"; }
 
 answer open <<EOF
 {"name":"Test Company Ltd","path":"$COMPANY","fiscal_year":{"start":"2027-02-01","end":"2028-01-31"},
-"session_date":"2027-03-31","lock_date":"2027-02-28","accounts":10,"schema":9,"test_file":true,"writable":true}
+"session_date":"2027-03-31","lock_date":"2027-02-28","accounts":10,"schema":10,"test_file":true,"writable":true}
 EOF
 answer trial_balance <<'EOF'
 {"as_of":"2027-03-31","rows":[
@@ -87,9 +87,28 @@ answer balance_sheet <<'EOF'
 {"kind":"grand-total","number":null,"name":"LIABILITIES AND EQUITY","amount_cents":1616500}]}
 EOF
 
+answer bank_lines <<'EOF'
+{"account":1060,"total":5,"accounts":[{"number":1060,"name":"Chequing","unsorted":5},{"number":2150,"name":"Credit card payable","unsorted":3}],"lines":[
+{"id":1,"date":"2027-03-02","description":"E-TRANSFER EXAMPLE COFFEE CO","amount_cents":1575000,"match":{"journal_line":4,"entry":2,"date":"2027-03-02","comment":"Example Coffee Co.: launch video"},"usual":null},
+{"id":2,"date":"2027-03-14","description":"EXAMPLE EDITING SUITE 604-555-0100","amount_cents":-6272,"match":null,"usual":{"account":5200,"tax_code":"GP"}},
+{"id":3,"date":"2027-03-18","description":"EXAMPLE FERRIES HORSESHOE BAY","amount_cents":-9850,"match":null,"usual":null},
+{"id":4,"date":"2027-03-22","description":"EXAMPLE VIDEO PLATFORM PAYOUT","amount_cents":41268,"match":null,"usual":{"account":4100,"tax_code":null}},
+{"id":5,"date":"2027-03-31","description":"ACCOUNT FEE","amount_cents":-1250,"match":null,"usual":null}]}
+EOF
+# The import screen is drawn without files: it reads as if a journal had
+# been chosen.
+answer read_files <<'EOF'
+{"kind":"books","files":["Journal.xlsx"],"company":"Example Co","entries":212,"opening_balances":false,"needs_opening_date":false,"first":"2026-02-01","last":"2027-03-30",
+"notes":["There are no opening balances. If the company was running before 2026-02-01, also choose its trial balance from the day before, together with these files."],"accounts":[
+{"index":0,"code":"1060","name":"Chequing","group":"asset","guessed":false,"debit_cents":1301500},
+{"index":1,"code":null,"name":"Sales","group":"revenue","guessed":false,"debit_cents":-1800000},
+{"index":2,"code":null,"name":"Studio","group":"expense","guessed":true,"debit_cents":420000},
+{"index":3,"code":"2455","name":"Owing to Sam","group":"liability","guessed":true,"debit_cents":-85000}]}
+EOF
+
 cat > "$ADDON/tally-books" <<EOF
 #!/bin/sh
-echo '{"hello":{"name":"tally-books","protocol":1,"version":"0.2.0-stand-in","schema":9}}'
+echo '{"hello":{"name":"tally-books","protocol":1,"version":"0.3.0-stand-in","schema":10}}'
 while IFS= read -r line; do
   id=\$(printf '%s' "\$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
   method=\$(printf '%s' "\$line" | sed 's/.*"method":"\([a-z_]*\)".*/\1/')
@@ -103,7 +122,7 @@ chmod 755 "$ADDON/tally-books"
 SHA="$(shasum -a 256 "$ADDON/tally-books" | cut -d' ' -f1)"
 SIZE="$(wc -c < "$ADDON/tally-books" | tr -d ' ')"
 cat > "$ADDON/addon.json" <<EOF
-{"version":"0.2.0-stand-in","protocol":1,"schema":9,"sha256":"$SHA","size":$SIZE,"installed_at":"2026-12-21T00:00:00Z"}
+{"version":"0.3.0-stand-in","protocol":1,"schema":10,"sha256":"$SHA","size":$SIZE,"installed_at":"2026-12-21T00:00:00Z"}
 EOF
 printf '{"books_company_file":"%s"}\n' "$COMPANY" > "$DATA/ui-prefs.json"
 echo "Stand-in Books add-on in $ADDON"
