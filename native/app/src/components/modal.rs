@@ -101,7 +101,7 @@ impl RenderOnce for Modal {
             .relative()
             .w_full()
             .max_w(px(self.size.max_width()))
-            .max_h(viewport.height - px(48.))
+            .max_h(viewport.height - px(crate::shell::caption::MODAL_MARGIN))
             .flex()
             .flex_col()
             .bg(t.panel)

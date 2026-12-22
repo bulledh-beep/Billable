@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use gpui::{
     div, img, px, Animation, AnimationExt as _, AnyElement, App, Div, ElementId, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window,
+    ParentElement, StatefulInteractiveElement, Styled, Window,
 };
 
 use super::{
     app::navigate,
+    caption,
     route::{BooksView, Route, Section},
 };
 use crate::{
@@ -147,7 +148,7 @@ fn suite_switch(t: &Theme, g: &mut Gallery, content_icon: AnyElement) -> impl In
             shadow(0.0, 0.0, 0.0, 0.5, gpui::Rgba { a: 0.08, ..t.fg.to_rgb() }),
         ]
     };
-    div()
+    caption::controls(div())
         .flex()
         .items_center()
         .p(px(3.))
@@ -238,14 +239,12 @@ pub fn render(section: Section, profile_view: AnyElement, window: &mut Window, c
         .border_r_1()
         .border_color(t.line)
         .child(
-            div()
-                .id("sidebar-drag")
-                .h(px(48.))
+            caption::drags(div().id("sidebar-drag"))
+                .h(px(caption::SUITE_BAR))
                 .flex_none()
                 .flex()
                 .items_center()
-                .pl(px(78.))
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                .pl(px(caption::LEAD))
                 .child(suite_switch(&t, g, content_icon)),
         )
         .child(
