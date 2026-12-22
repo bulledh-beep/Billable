@@ -11,7 +11,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 /// What the second copy of Billable is started with.
@@ -198,7 +197,7 @@ fn listen(path: &Path) -> Heard {
         Err(_) => return Heard::Failed,
     }
     let Ok(exe) = std::env::current_exe() else { return Heard::Failed };
-    let out = crate::texting::run_limited(Command::new(exe).arg(FLAG).arg(path), HELPER_LIMIT);
+    let out = crate::texting::run_limited(crate::process::command(exe).arg(FLAG).arg(path), HELPER_LIMIT);
     match out {
         Ok(out) => read_helper(out.status.code(), &String::from_utf8_lossy(&out.stdout)),
         // Stopped for taking too long: a voice message this Mac couldn't make out.

@@ -336,6 +336,40 @@ jobs:
           Write-Output "billable:// opens: $link"
           if ($link -notlike "*billable.exe*") { throw "billable:// links aren't registered" }
           $env:BILLABLE_USER_DATA = "$env:RUNNER_TEMP\smoke-data"
+
+          # Stand-ins for claude and codex that note whether they were given a
+          # terminal window. (Windows PowerShell, as pwsh can't build an exe.)
+          $fakes = "$env:RUNNER_TEMP\fake-agents"
+          New-Item -ItemType Directory -Force $fakes | Out-Null
+          $env:BILLABLE_WINDOW_LOG = "$env:RUNNER_TEMP\agent-windows.log"
+          @'
+          using System; using System.IO; using System.Runtime.InteropServices; using System.Threading;
+          public static class Fake {
+            [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            public static int Main(string[] args) {
+              Thread.Sleep(500);
+              string line = (IsWindowVisible(GetConsoleWindow()) ? "window" : "hidden") + " " + AppDomain.CurrentDomain.FriendlyName + " " + string.Join(" ", args) + "\r\n";
+              for (int i = 0; i < 50; i++) {
+                try { File.AppendAllText(Environment.GetEnvironmentVariable("BILLABLE_WINDOW_LOG"), line); break; }
+                catch (IOException) { Thread.Sleep(20); }
+              }
+              Console.WriteLine("9.9.9");
+              return 0;
+            }
+          }
+          '@ | Set-Content "$fakes\fake.cs"
+          powershell -NoProfile -Command "Add-Type -Path '$fakes\fake.cs' -OutputAssembly '$fakes\claude.exe' -OutputType ConsoleApplication"
+          if (-not (Test-Path "$fakes\claude.exe")) { throw "the stand-in agent wasn't built" }
+          Copy-Item "$fakes\claude.exe" "$fakes\codex.exe"
+          # Started plainly, one does get a window, so the check can tell.
+          Start-Process -FilePath "$fakes\claude.exe" -ArgumentList 'control' -Wait
+          $control = Get-Content $env:BILLABLE_WINDOW_LOG
+          Write-Output "Stand-in started plainly: $control"
+          if ($control -notlike 'window *') { throw "the stand-in can't tell when it has a window" }
+          Remove-Item $env:BILLABLE_WINDOW_LOG
+          $env:PATH = "$fakes;$env:PATH"
+
           $p = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 20
           if ($p.HasExited) { throw "Billable quit by itself (exit code $($p.ExitCode))" }
@@ -356,6 +390,15 @@ jobs:
           Start-Sleep -Seconds 4
           $copies = @(Get-Process billable -ErrorAction SilentlyContinue)
           if ($copies.Count -ne 1) { throw "a second billable:// link opened a second copy" }
+
+          # A sign-in link starts the agents engine, which looks for claude and
+          # codex: neither may open a terminal window.
+          Start-Process -FilePath $exe -ArgumentList 'billable://oauth?state=none'
+          Start-Sleep -Seconds 10
+          $ran = @(Get-Content $env:BILLABLE_WINDOW_LOG -ErrorAction SilentlyContinue)
+          Write-Output "Agents Billable started:" $ran
+          if (-not ($ran -match 'claude') -or -not ($ran -match 'codex')) { throw "Billable never looked for claude and codex" }
+          if ($ran -like 'window *') { throw "Billable opened a terminal window" }
           Stop-Process -Id $p.Id -Force
           Start-Sleep -Seconds 2
 
