@@ -8,7 +8,11 @@ use std::{fs, path::PathBuf};
 
 use std::io::Write;
 
-use billable_core::books::{cents_text, download, BooksAddon, Offer, Platform};
+use billable_core::books::{
+    cents_text, download,
+    ledger::{new_form_id, Direction, EntryForm, JournalForm, JournalLine, MoneyForm},
+    BooksAddon, Offer, Platform,
+};
 
 #[test]
 fn installs_the_real_addon_and_reads_a_test_company() {
@@ -68,5 +72,71 @@ fn installs_the_real_addon_and_reads_a_test_company() {
     addon.remove().unwrap();
     assert!(addon.installed().is_none());
     assert!(copy.exists());
+    fs::remove_dir_all(&data).unwrap();
+}
+
+/// Working in the sample company, the way the Books screens do. Needs only
+/// `BILLABLE_BOOKS_ADDON`.
+#[test]
+fn works_in_the_sample_company() {
+    let Some(program) = std::env::var_os("BILLABLE_BOOKS_ADDON") else {
+        eprintln!("skipped: set BILLABLE_BOOKS_ADDON to run it");
+        return;
+    };
+    let data = std::env::temp_dir().join(new_form_id());
+    fs::create_dir_all(&data).unwrap();
+    let addon = BooksAddon::in_user_data(&data);
+    addon.install(&PathBuf::from(program), chrono::Utc::now()).unwrap();
+    let mut engine = addon.start().unwrap();
+    let today = chrono::Local::now().date_naive();
+    engine.set_today(today);
+    let company = engine.create_sample(&data.join("Sample.tally"), "Billable test").unwrap();
+    assert!(company.test_file);
+    assert_eq!(company.writable, Some(true));
+    assert_eq!(company.session_date, today);
+
+    let accounts = engine.accounts().unwrap();
+    assert!(accounts.iter().any(|a| a.holds_money() && a.postable));
+    let codes = engine.tax_codes().unwrap();
+    assert!(codes.iter().any(|c| c.code == "G" && c.purchases));
+    let before = engine.entries("", 10).unwrap();
+    assert_eq!(before.entries.len(), 10);
+
+    let mut money = MoneyForm {
+        direction: Direction::Out,
+        date: today,
+        account: 2150,
+        category: 5510,
+        amount_cents: 2_100,
+        tax_code: Some("G".into()),
+        tax_included: true,
+        source: "R-77".into(),
+        comment: "Team lunch".into(),
+    };
+    let preview = engine.preview(&money).unwrap();
+    assert_eq!((preview.net_cents, preview.taxes[0].amount_cents), (2_000, 100));
+    let id = new_form_id();
+    let posted = engine.post(&EntryForm::Money(money.clone()), &id).unwrap();
+    assert_eq!(engine.post(&EntryForm::Money(money.clone()), &id).unwrap(), posted);
+    assert_eq!(posted.money.as_ref(), Some(&money));
+    money.amount_cents = 4_200;
+    let fixed = engine.correct(posted.id, &EntryForm::Money(money), "Half the bill", &new_form_id()).unwrap();
+    assert_eq!(fixed.corrects, Some(posted.id));
+    let undone = engine.reverse(fixed.id, "Not ours").unwrap();
+    assert_eq!(undone.reverses, Some(fixed.id));
+
+    let line = |account, debit_cents, credit_cents| JournalLine { account, debit_cents, credit_cents, memo: String::new() };
+    let journal = JournalForm { date: today, source: String::new(), comment: "Move to petty cash".into(), lines: vec![line(1080, 5_000, 0), line(1060, 0, 5_000)] };
+    engine.post(&EntryForm::Journal(journal), &new_form_id()).unwrap();
+    engine.add_account(5630, "Studio rent", "").unwrap();
+
+    assert_eq!(engine.entries("", 10).unwrap().total, before.total + 5);
+    let cash = engine.activity(1080).unwrap();
+    assert_eq!((cash.lines.len(), cash.closing_cents), (1, 5_000));
+    let income = engine.income_statement().unwrap();
+    assert_eq!(income.net_income_cents, income.total_revenue_cents - income.total_expense_cents);
+    assert!(engine.balance_sheet().unwrap().balanced);
+    assert!(engine.trial_balance(None).unwrap().balanced);
+    engine.shut_down();
     fs::remove_dir_all(&data).unwrap();
 }

@@ -9,12 +9,19 @@
 
 use std::{
     cell::RefCell,
-    path::PathBuf,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
-use billable_core::books::{download, Answer, BooksAddon, CompanySummary, Engine, EngineError, Installed, Offer, Platform, TrialBalance};
+use billable_core::books::{
+    download,
+    ledger::{BalanceSheet, Entries, IncomeStatement, LedgerAccount, TaxCode},
+    Answer, BooksAddon, CompanySummary, Engine, EngineError, Installed, Offer, Platform, TrialBalance,
+};
 use gpui::{App, AsyncApp, Task};
 
 use crate::{
@@ -35,12 +42,36 @@ pub enum OfferState {
     Answered(Answer),
 }
 
+/// How many entries the list shows at first, and how many more each time.
+pub const PAGE: usize = 100;
+
+/// What's in the open company file, all read at once so it agrees with
+/// itself.
+pub struct Ledger {
+    pub accounts: Vec<LedgerAccount>,
+    pub tax_codes: Vec<TaxCode>,
+    pub entries: Entries,
+    pub income: IncomeStatement,
+    pub sheet: BalanceSheet,
+}
+
+impl Ledger {
+    pub fn account(&self, number: u32) -> Option<&LedgerAccount> {
+        self.accounts.iter().find(|a| a.number == number)
+    }
+}
+
 /// What the Books screen shows.
 #[derive(Clone, Default)]
 pub struct View {
     pub installed: Option<Installed>,
     pub company: Option<CompanySummary>,
     pub trial_balance: Option<TrialBalance>,
+    /// `None` when the add-on is too old to say more than a trial balance.
+    pub ledger: Option<Arc<Ledger>>,
+    /// What the entries are searched for, and how many to list.
+    pub search: String,
+    pub limit: usize,
     /// What's happening now ("Opening the company file…"), if anything.
     pub busy: Option<&'static str>,
     /// The last thing that went wrong.
@@ -50,6 +81,19 @@ pub struct View {
 }
 
 impl View {
+    /// Whether the open file can be worked in.
+    pub fn writable(&self) -> bool {
+        self.ledger.is_some() && self.company.as_ref().is_some_and(|c| c.writable == Some(true))
+    }
+
+    fn close(&mut self) {
+        self.company = None;
+        self.trial_balance = None;
+        self.ledger = None;
+        self.search.clear();
+        self.limit = PAGE;
+    }
+
     /// The offered build, when this Billable can run it.
     pub fn offer(&self) -> Option<&Offer> {
         match &self.offer {
@@ -69,6 +113,8 @@ impl View {
 struct Run {
     addon: Option<BooksAddon>,
     view: View,
+    /// The number of the reading on the screen.
+    shown: u64,
     /// The remembered company file was opened (or tried) this session.
     reopened: bool,
     /// When FeedHQ was last asked for the offer, and with which connection
@@ -82,7 +128,17 @@ thread_local! {
 
 /// The running add-on, shared with the background thread that talks to it.
 /// One request at a time.
-static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+static ENGINE: Mutex<Option<Running>> = Mutex::new(None);
+
+struct Running {
+    engine: Engine,
+    /// The company file it has open.
+    open: Option<PathBuf>,
+}
+
+/// Counts what has been read from company files (while `ENGINE` is held), so
+/// an older reading that arrives late never replaces a newer one.
+static READINGS: AtomicU64 = AtomicU64::new(0);
 
 fn with<R>(f: impl FnOnce(&mut Run) -> R) -> R {
     RUN.with(|r| f(&mut r.borrow_mut()))
@@ -128,65 +184,221 @@ fn audit_user() -> String {
 
 /// Runs `f` with the add-on, starting it if it isn't running (or stopped
 /// answering). Blocking: call from a background thread.
-fn with_engine<T>(addon: &BooksAddon, f: impl FnOnce(&mut Engine) -> Result<T, EngineError>) -> Result<T, String> {
+fn with_engine<T>(addon: &BooksAddon, f: impl FnOnce(&mut Running) -> Result<T, EngineError>) -> Result<T, String> {
     let mut slot = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_none_or(|e| e.is_broken()) {
-        *slot = Some(addon.start().map_err(|e| e.to_string())?);
+    if slot.as_ref().is_none_or(|r| r.engine.is_broken()) {
+        *slot = Some(Running { engine: addon.start().map_err(|e| e.to_string())?, open: None });
     }
-    let engine = slot.as_mut().expect("started above");
-    let result = f(engine).map_err(|e| e.to_string());
-    if engine.is_broken() {
-        *slot = None;
-    }
-    result
+    let running = slot.as_mut().expect("started above");
+    running.engine.set_today(chrono::Local::now().date_naive());
+    f(running).map_err(|e| e.to_string())
 }
 
 /// Stops the add-on and waits for it to end. Blocking.
 fn stop_engine() {
-    let engine = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(engine) = engine {
-        engine.shut_down();
+    let running = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(running) = running {
+        running.engine.shut_down();
     }
 }
 
-/// Opens a company file and reads its trial balance.
+/// Everything the Books screen shows of a company file.
+struct Reading {
+    number: u64,
+    company: CompanySummary,
+    trial_balance: TrialBalance,
+    ledger: Option<Arc<Ledger>>,
+}
+
+impl Running {
+    fn read(&mut self, company: CompanySummary, search: &str, limit: usize) -> Result<Reading, EngineError> {
+        let e = &mut self.engine;
+        let trial_balance = e.trial_balance(None)?;
+        // An add-on that doesn't say whether a file can be worked in is from
+        // before it could be, and has no more to tell.
+        let ledger = match company.writable {
+            None => None,
+            Some(_) => Some(Arc::new(Ledger {
+                accounts: e.accounts()?,
+                tax_codes: e.tax_codes()?,
+                entries: e.entries(search, limit)?,
+                income: e.income_statement()?,
+                sheet: e.balance_sheet()?,
+            })),
+        };
+        Ok(Reading { number: READINGS.fetch_add(1, Ordering::Relaxed) + 1, company, trial_balance, ledger })
+    }
+
+    /// Makes sure `path` is the file that's open: after the add-on had to be
+    /// started again, nothing is.
+    fn ensure_open(&mut self, path: &Path, user: &str) -> Result<(), EngineError> {
+        if self.open.as_deref() != Some(path) {
+            self.open = None;
+            self.engine.open(path, user)?;
+            self.open = Some(path.to_path_buf());
+        }
+        Ok(())
+    }
+}
+
+/// Opens a company file and reads it.
 pub fn open_company(path: PathBuf, cx: &mut App) {
+    show_company("Opening the company file…", cx, move |running, user| {
+        running.open = None;
+        let company = running.engine.open(&path, user)?;
+        running.open = Some(path);
+        Ok(company)
+    });
+}
+
+/// Where the sample companies are kept: Billable's own folder on this
+/// computer, which data sync doesn't carry.
+fn sample_file(dir: &Path, n: u32) -> PathBuf {
+    let name = if n == 1 { "Sample company.tally".to_string() } else { format!("Sample company {n}.tally") };
+    dir.join("books").join(name)
+}
+
+/// Opens the sample company: the newest one there is, or a `fresh` one. An
+/// older sample is left where it is.
+pub fn open_sample(fresh: bool, cx: &mut App) {
+    let dir = store::store(cx).dir.clone();
+    let mut next = 1;
+    while sample_file(&dir, next).exists() {
+        next += 1;
+    }
+    if next > 1 && !fresh {
+        open_company(sample_file(&dir, next - 1), cx);
+        return;
+    }
+    let path = sample_file(&dir, next);
+    show_company("Making a sample company…", cx, move |running, user| {
+        std::fs::create_dir_all(dir.join("books")).map_err(EngineError::Start)?;
+        running.open = None;
+        let company = running.engine.create_sample(&path, user)?;
+        running.open = Some(path);
+        Ok(company)
+    });
+}
+
+fn show_company(busy: &'static str, cx: &mut App, open: impl FnOnce(&mut Running, &str) -> Result<CompanySummary, EngineError> + Send + 'static) {
     let Some(addon) = addon() else { return };
     if view().busy.is_some() {
         return;
     }
     update(cx, |v| {
-        v.busy = Some("Opening the company file…");
+        v.busy = Some(busy);
         v.error = None;
     });
     let user = audit_user();
     let work = cx.background_executor().spawn(async move {
-        with_engine(&addon, |e| {
-            let company = e.open(&path, &user)?;
-            let tb = e.trial_balance(None)?;
-            Ok((company, tb))
+        with_engine(&addon, |running| {
+            let company = open(running, &user)?;
+            running.read(company, "", PAGE)
         })
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
         let result = work.await;
         cx.update(|cx| match result {
-            Ok((company, tb)) => {
-                remember_file(Some(company.path.clone()), cx);
-                update(cx, |v| {
-                    v.busy = None;
-                    v.company = Some(company);
-                    v.trial_balance = Some(tb);
-                });
+            Ok(reading) => {
+                remember_file(Some(reading.company.path.clone()), cx);
+                with(|r| r.view.close());
+                update(cx, |v| v.busy = None);
+                show(reading, cx);
             }
             Err(e) => update(cx, |v| {
                 v.busy = None;
-                v.company = None;
-                v.trial_balance = None;
+                v.close();
                 v.error = Some(e);
             }),
         });
     })
     .detach();
+}
+
+/// Puts a reading on the screen, unless a newer one is already there.
+fn show(reading: Reading, cx: &mut App) {
+    if with(|r| r.shown) > reading.number {
+        return;
+    }
+    with(|r| r.shown = reading.number);
+    update(cx, |v| {
+        v.company = Some(reading.company);
+        v.trial_balance = Some(reading.trial_balance);
+        v.ledger = reading.ledger;
+        v.error = None;
+    });
+}
+
+/// Asks the add-on something about the open file, off the main thread.
+pub fn ask<T: Send + 'static>(
+    cx: &mut App,
+    question: impl FnOnce(&mut Engine) -> Result<T, EngineError> + Send + 'static,
+    done: impl FnOnce(Result<T, String>, &mut App) + 'static,
+) {
+    let (Some(addon), Some(company)) = (addon(), view().company) else { return };
+    let user = audit_user();
+    let work = cx.background_executor().spawn(async move {
+        with_engine(&addon, |running| {
+            running.ensure_open(Path::new(&company.path), &user)?;
+            question(&mut running.engine)
+        })
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = work.await;
+        cx.update(|cx| done(result, cx));
+    })
+    .detach();
+}
+
+/// Changes the open file, then reads it again so the screen shows it. `done`
+/// hears whether the change itself was made.
+pub fn change<T: Send + 'static>(
+    cx: &mut App,
+    change: impl FnOnce(&mut Engine) -> Result<T, EngineError> + Send + 'static,
+    done: impl FnOnce(Result<T, String>, &mut App) + 'static,
+) {
+    let (Some(addon), Some(company)) = (addon(), view().company) else { return };
+    let user = audit_user();
+    let (search, limit) = with(|r| (r.view.search.clone(), r.view.limit));
+    let work = cx.background_executor().spawn(async move {
+        with_engine(&addon, |running| {
+            let path = PathBuf::from(&company.path);
+            running.ensure_open(&path, &user)?;
+            let made = change(&mut running.engine)?;
+            // The change is made, whatever happens to this reading.
+            Ok((made, running.read(company, &search, limit).map_err(|e| e.to_string())))
+        })
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = work.await;
+        cx.update(|cx| match result {
+            Ok((made, reading)) => {
+                done(Ok(made), cx);
+                match reading {
+                    Ok(reading) => show_if_open(reading, cx),
+                    Err(e) => update(cx, |v| v.error = Some(e)),
+                }
+            }
+            Err(e) => done(Err(e), cx),
+        });
+    })
+    .detach();
+}
+
+/// Shows a reading of the open file, unless another file was opened since.
+fn show_if_open(reading: Reading, cx: &mut App) {
+    if view().company.is_some_and(|c| c.path == reading.company.path) {
+        show(reading, cx);
+    }
+}
+
+/// Lists the entries that match `search`, up to `limit`.
+pub fn list_entries(search: String, limit: usize, cx: &mut App) {
+    with(|r| {
+        r.view.search = search;
+        r.view.limit = limit;
+    });
+    refresh(cx);
 }
 
 /// Opens the company file from last time, once a session, when the Books
@@ -201,11 +413,13 @@ pub fn reopen_last(cx: &mut App) {
     }
 }
 
-/// Reads the open file again (its trial balance as it is now).
+/// Reads the open file again.
 pub fn refresh(cx: &mut App) {
-    if let Some(company) = view().company {
-        open_company(PathBuf::from(company.path), cx);
-    }
+    change(cx, |_| Ok(()), |result, cx| {
+        if let Err(e) = result {
+            update(cx, |v| v.error = Some(e));
+        }
+    });
 }
 
 /// Closes the company file. Billable won't open it next time.
@@ -213,13 +427,15 @@ pub fn close_company(cx: &mut App) {
     let Some(addon) = addon() else { return };
     remember_file(None, cx);
     update(cx, |v| {
-        v.company = None;
-        v.trial_balance = None;
+        v.close();
         v.error = None;
     });
     cx.background_executor()
         .spawn(async move {
-            let _ = with_engine(&addon, |e| e.close());
+            let _ = with_engine(&addon, |running| {
+                running.open = None;
+                running.engine.close()
+            });
         })
         .detach();
 }
@@ -286,8 +502,7 @@ fn finish_install(work: Task<Result<Installed, String>>, cx: &mut App) {
                     update(cx, |v| {
                         v.busy = None;
                         v.installed = Some(installed);
-                        v.company = None;
-                        v.trial_balance = None;
+                        v.close();
                     });
                     toast_success(format!("Books {version} is installed"), cx);
                 }

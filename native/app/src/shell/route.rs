@@ -18,9 +18,33 @@ pub enum Route {
     TaxOverview,
     TaxSettings,
     /// The Books add-on's screen (shown in the sidebar once it's installed).
-    Books,
+    Books(BooksView),
     Settings,
     Content,
+}
+
+/// What the Books screen opens on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BooksView {
+    #[default]
+    Entries,
+    Accounts,
+    Reports,
+    /// The entries, with a form open over them.
+    MoneyIn,
+    MoneyOut,
+    Journal,
+}
+
+impl BooksView {
+    const PATHS: [(BooksView, &'static str); 6] = [
+        (BooksView::Entries, "/books"),
+        (BooksView::Accounts, "/books/accounts"),
+        (BooksView::Reports, "/books/reports"),
+        (BooksView::MoneyIn, "/books/money-in"),
+        (BooksView::MoneyOut, "/books/money-out"),
+        (BooksView::Journal, "/books/journal"),
+    ];
 }
 
 /// The sidebar entry a route belongs to.
@@ -72,7 +96,10 @@ impl Route {
             ["commissions"] => Route::Commissions,
             ["tax-overview"] => Route::TaxOverview,
             ["tax-settings"] => Route::TaxSettings,
-            ["books"] => Route::Books,
+            ["books", ..] => {
+                let path = format!("/{}", parts.join("/"));
+                Route::Books(BooksView::PATHS.iter().find(|(_, p)| *p == path).map(|(v, _)| *v).unwrap_or_default())
+            }
             ["settings"] => Route::Settings,
             ["content"] => Route::Content,
             _ => Route::Dashboard,
@@ -110,7 +137,7 @@ impl Route {
             Route::Commissions => "/commissions".into(),
             Route::TaxOverview => "/tax-overview".into(),
             Route::TaxSettings => "/tax-settings".into(),
-            Route::Books => "/books".into(),
+            Route::Books(view) => BooksView::PATHS.iter().find(|(v, _)| v == view).map_or("/books", |(_, p)| p).into(),
             Route::Settings => "/settings".into(),
             Route::Content => "/content".into(),
         }
@@ -127,7 +154,7 @@ impl Route {
             Route::Commissions => Section::Commissions,
             Route::TaxOverview => Section::TaxOverview,
             Route::TaxSettings => Section::TaxSettings,
-            Route::Books => Section::Books,
+            Route::Books(_) => Section::Books,
             Route::Settings => Section::Settings,
             Route::Content => Section::Content,
         }
@@ -154,6 +181,8 @@ mod tests {
             "/invoices/new?project_ids=1,2",
             "/tax-overview",
             "/books",
+            "/books/accounts",
+            "/books/money-out",
         ] {
             assert_eq!(Route::parse(p).path(), p);
         }
