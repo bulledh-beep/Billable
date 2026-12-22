@@ -18,10 +18,10 @@ HTML
 echo '<!doctype html><body><input type="password" value="hunter22" style="width:300px;height:30px">' > "$WORK/frame.html"
 (cd "$WORK" && exec python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1) &
 SERVER=$!
-trap 'kill $SERVER' EXIT
+trap 'kill $SERVER; pgrep -lf "Google Chrome" | cut -c1-200 | head -5' EXIT
 cargo build -p billable-agents --example browser_check
 # Browsers send every name under .localhost to this Mac.
-perl -e 'alarm 180; exec @ARGV' target/debug/examples/browser_check "$OUT" "http://app.localhost:8765/" "app.localhost"
+perl -e 'alarm 300; exec @ARGV' target/debug/examples/browser_check "$OUT" "http://app.localhost:8765/" "app.localhost"
 ls -la "$OUT" "$HOME/Library/Application Support/Google/Chrome/FeedHQ" | head -40
 python3 - <<'PY'
 import json, os

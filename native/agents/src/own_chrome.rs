@@ -92,7 +92,7 @@ pub fn open(url: Option<&str>) {
     if let Some(u) = url {
         c.arg(u);
     }
-    let _ = crate::process::run_with_timeout(&mut c, std::time::Duration::from_secs(10));
+    let _ = crate::process::run_with_timeout(&mut c, std::time::Duration::from_secs(30));
 }
 
 /// Set it up: make it if it isn't there, and open it on the step that's left.

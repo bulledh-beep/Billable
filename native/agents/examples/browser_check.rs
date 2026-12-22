@@ -17,10 +17,18 @@ fn main() -> Result<(), String> {
     println!("screen recording {}, accessibility {}", access.screen, access.control);
     println!("profile before: {}", own_chrome::state().word());
     println!("profile after set up: {}", own_chrome::set_up()?.word());
-    std::thread::sleep(Duration::from_secs(12));
+    // A build Mac's first Chrome start is slow.
+    for waited in 0..60 {
+        if computer::chrome_window().is_some() {
+            println!("a window after about {} s", waited * 2);
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
     own_chrome::open(Some(url));
-    std::thread::sleep(Duration::from_secs(6));
+    std::thread::sleep(Duration::from_secs(8));
     println!("in front: {:?}, page: {:?}, window: {:?}", computer::front_app(), computer::chrome_url(), computer::chrome_window());
+    std::fs::write(Path::new(out).join("screen.jpg"), computer::capture_region(computer::main_display(), 1600, 80)?).map_err(|e| e.to_string())?;
     if !access.control || !access.screen {
         println!("SKIPPED: this Mac doesn't allow Accessibility and Screen Recording");
         return Ok(());
