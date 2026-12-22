@@ -14,7 +14,7 @@ pub mod glide;
 
 use glide::{Glide, SuiteApp};
 
-use super::{route::Route, sidebar, toolbar};
+use super::{caption, route::Route, sidebar, toolbar};
 use crate::{
     components::toast::render_toasts,
     motion,
@@ -441,7 +441,11 @@ impl Render for BillableApp {
         if !on_content {
             root = root.child(crate::components::whats_new::view(cx));
         }
-        root.child(self.phone_connect.clone()).children(render_toasts(cx))
+        root.child(self.phone_connect.clone()).children(render_toasts(cx)).children(caption::buttons(
+            if on_content { caption::SUITE_BAR } else { caption::TOOLBAR },
+            window,
+            cx,
+        ))
     }
 }
 
