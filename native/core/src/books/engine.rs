@@ -79,6 +79,13 @@ pub struct CompanySummary {
     /// How many accounts the chart has.
     pub accounts: u32,
     pub schema: u32,
+    /// Made as a test company, for good.
+    #[serde(default)]
+    pub test_file: bool,
+    /// Whether the add-on lets anyone work in it. `None`: an older add-on
+    /// that can only show files.
+    #[serde(default)]
+    pub writable: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -100,7 +107,7 @@ pub struct TrialBalance {
     pub balanced: bool,
 }
 
-fn date<'de, D: Deserializer<'de>>(d: D) -> Result<NaiveDate, D::Error> {
+pub(super) fn date<'de, D: Deserializer<'de>>(d: D) -> Result<NaiveDate, D::Error> {
     let s = String::deserialize(d)?;
     NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(serde::de::Error::custom)
 }
@@ -193,6 +200,8 @@ pub struct Engine {
     next_id: u64,
     broken: bool,
     timeout: Duration,
+    /// Sent with every request, so entries can be dated up to today here.
+    today: Option<NaiveDate>,
 }
 
 impl Engine {
@@ -230,7 +239,7 @@ impl Engine {
             }
         });
         // Dropping the engine on any error below also stops the program.
-        let mut engine = Engine { hello: Hello::default(), input: Some(input), lines, child, next_id: 1, broken: false, timeout: ANSWER_TIMEOUT };
+        let mut engine = Engine { hello: Hello::default(), input: Some(input), lines, child, next_id: 1, broken: false, timeout: ANSWER_TIMEOUT, today: None };
         reader.map_err(EngineError::Start)?;
         let first = match engine.next_line(hello_timeout) {
             Ok(line) => line,
@@ -268,6 +277,11 @@ impl Engine {
         self.timeout = timeout;
     }
 
+    /// The day it is where the person is.
+    pub fn set_today(&mut self, today: NaiveDate) {
+        self.today = Some(today);
+    }
+
     /// Opens a company file (closing any that was open). `user` is the name
     /// the add-on records in the company file's audit log.
     pub fn open(&mut self, path: &Path, user: &str) -> Result<CompanySummary, EngineError> {
@@ -289,7 +303,10 @@ impl Engine {
     }
 
     /// Sends one request and reads its answer.
-    pub fn call<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T, EngineError> {
+    pub fn call<T: DeserializeOwned>(&mut self, method: &str, mut params: Value) -> Result<T, EngineError> {
+        if let (Some(today), Some(params)) = (self.today, params.as_object_mut()) {
+            params.insert("today".into(), json!(today.format("%Y-%m-%d").to_string()));
+        }
         if self.broken {
             return Err(EngineError::Stopped);
         }
@@ -478,11 +495,24 @@ mod tests {
         assert_eq!(company.fiscal_year.end, NaiveDate::from_ymd_opt(2028, 1, 31).unwrap());
         assert_eq!(company.lock_date, None);
         assert_eq!(company.accounts, 75);
+        // An add-on from before Books could be worked in.
+        assert_eq!((company.test_file, company.writable), (false, None));
         let tb = engine.trial_balance(NaiveDate::from_ymd_opt(2027, 3, 31)).unwrap();
         assert_eq!(tb.rows.len(), 2);
         assert_eq!(tb.rows[0].debit_cents, 105_000);
         assert_eq!(tb.total_credit_cents, 105_000);
         assert!(tb.balanced);
+    }
+
+    #[test]
+    fn says_what_day_it_is() {
+        let mut engine = fake(HELLO, |r| {
+            assert_eq!(r["params"]["today"], "2026-12-22");
+            ok(&r, json!({}))
+        })
+        .unwrap();
+        engine.set_today(NaiveDate::from_ymd_opt(2026, 12, 22).unwrap());
+        engine.close().unwrap();
     }
 
     #[test]
