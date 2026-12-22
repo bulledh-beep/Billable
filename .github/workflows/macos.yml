@@ -7,9 +7,12 @@ name: macOS and Windows build
 #
 # Everything that can run at once does: the two slices build on separate Macs
 # while the unit tests and the Intel screen check run alongside, then one job
-# joins the slices into the app. Rust's compiled libraries are cached, so only
-# Billable's own crates rebuild. Pull requests and pushes use the "ci" profile
-# (no fat LTO); tags and Run workflow build exactly what ships ("release").
+# joins the slices into the app. On Windows and Intel, the tests, the app and
+# the screens each get their own machine. Rust's compiled libraries are cached,
+# so only Billable's own crates rebuild; only main saves them, as GitHub keeps
+# 10 GB and copies from every pull request pushed the useful ones out. Pull
+# requests and pushes use the "ci" profile (no fat LTO); tags and Run workflow
+# build exactly what ships ("release").
 on:
   push:
     branches: [main]
@@ -26,6 +29,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Enough for a readable backtrace, and much less to compile, link and cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   # What ships is built with the release profile; checks use the quicker ci one.
   PROFILE: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && 'release' || 'ci' }}
 
@@ -54,6 +59,7 @@ jobs:
         with:
           workspaces: native
           key: ${{ matrix.target }}-${{ env.PROFILE }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the ${{ matrix.arch }} binary (${{ env.PROFILE }} profile)
         run: |
@@ -86,6 +92,7 @@ jobs:
         with:
           workspaces: native
           key: tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Unit tests (Apple Silicon)
         run: cargo test --workspace
@@ -183,7 +190,7 @@ jobs:
         run: scripts/voice-check.sh release/Billable.app
 
   intel:
-    name: Intel Mac (tests and screens)
+    name: Intel Mac (tests)
     runs-on: macos-15-intel
     timeout-minutes: 90
     defaults:
@@ -206,9 +213,36 @@ jobs:
         with:
           workspaces: native
           key: intel
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Unit tests (Intel)
         run: cargo test --workspace
+
+  intel-screens:
+    name: Intel Mac (screens)
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Confirm this is an Intel Mac
+        run: |
+          echo "machine: $(uname -m), macOS $(sw_vers -productVersion)"
+          sysctl -n machdep.cpu.brand_string
+          test "$(uname -m)" = x86_64
+          test "$(sysctl -in hw.optional.arm64 || echo 0)" != 1
+
+      - name: Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: native
+          key: intel-screens
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Drawing the screens doesn't need the shipping build's fat LTO, so this
       # always uses the ci profile and stays cached.
@@ -270,8 +304,8 @@ jobs:
       - name: Launch the installed app on Intel
         run: scripts/smoke-test.sh "$RUNNER_TEMP/Applications/Billable.app"
 
-  windows:
-    name: Windows (build, test, installer)
+  windows-tests:
+    name: Windows (unit tests)
     runs-on: windows-2025
     timeout-minutes: 90
     defaults:
@@ -289,7 +323,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: native
-          key: windows-${{ env.PROFILE }}
+          key: windows-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The date tests were checked against Node in America/Edmonton and set
       # TZ for it, which only Unix honours; Windows takes the zone from the
@@ -301,10 +336,29 @@ jobs:
           Get-TimeZone
 
       - name: Unit tests (Windows)
-        run: cargo test -p billable-core -p billable
+        run: cargo test --workspace
 
-      - name: Agents engine tests (Windows)
-        run: cargo test -p billable-agents
+  windows:
+    name: Windows (build, installer)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: native
+          key: windows-app-${{ env.PROFILE }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build billable.exe (${{ env.PROFILE }} profile)
         run: |
@@ -457,6 +511,28 @@ jobs:
           path: native/release/*-setup.exe
           if-no-files-found: error
 
+  windows-screens:
+    name: Windows (screens)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: native
+          key: windows-screens
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       # Drawing the screens doesn't need the shipping build, so this uses
       # the ci profile. A look at how Windows draws Billable (fonts, sizes).
       - name: Draw every main screen on Windows
@@ -485,7 +561,7 @@ jobs:
     # The Intel jobs still run and report, but a release doesn't wait for
     # the slower Intel runners. It does wait for Windows, whose installer
     # goes in the same release.
-    needs: [tests, universal, windows]
+    needs: [tests, universal, windows, windows-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
