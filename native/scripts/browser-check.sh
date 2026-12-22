@@ -22,7 +22,7 @@ trap 'kill $SERVER; pgrep -lf "Google Chrome" | cut -c1-200 | head -5' EXIT
 cargo build -p billable-agents --example browser_check
 # A plain Chrome first: slow or stuck here is the build Mac, not Billable.
 xattr -p com.apple.quarantine "/Applications/Google Chrome.app" 2>/dev/null | sed 's/^/quarantined: /' || true
-/usr/bin/time open -na "Google Chrome" --args --user-data-dir="$WORK/plain" --no-first-run --no-default-browser-check about:blank || true
+perl -e 'alarm 60; exec @ARGV' open -na "Google Chrome" --args --user-data-dir="$WORK/plain" --no-first-run --no-default-browser-check about:blank || true
 for n in $(seq 1 45); do
   if pgrep -f "Helper \(Renderer\).*$WORK/plain" >/dev/null || pgrep -f "Renderer.*--type=renderer" >/dev/null; then echo "plain Chrome was up after about $((n * 2)) s"; break; fi
   sleep 2
