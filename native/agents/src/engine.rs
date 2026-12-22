@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 mod repo;
 
 use crate::{
-    attachments, claude, codex, commands, computer, vault,
+    antigravity, attachments, claude, codex, commands, computer, vault,
     discovery::{self, Binaries},
     driver::DriverEvent,
     guard, handoff,
@@ -88,6 +88,7 @@ pub struct EngineConfig {
     /// Fixed CLI paths (tests); otherwise they're searched for.
     pub claude_bin: Option<PathBuf>,
     pub codex_bin: Option<PathBuf>,
+    pub antigravity_bin: Option<PathBuf>,
     /// Ask the login shell for its PATH when looking for the CLIs.
     pub login_shell: bool,
     /// Ask FeedHQ for its OAuth issuer, which may differ from the
@@ -108,6 +109,7 @@ impl EngineConfig {
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             claude_bin: None,
             codex_bin: None,
+            antigravity_bin: None,
             login_shell: true,
             discover_issuer: true,
             folder_picker: None,
@@ -127,6 +129,7 @@ enum Cmd {
     Request(Source, String),
     OAuthRedirect(String),
     Claude { thread: String, gen: u64, ev: DriverEvent },
+    Antigravity { thread: String, gen: u64, ev: DriverEvent },
     Codex { gen: u64, inc: codex::Incoming },
     CodexServer { gen: u64, result: Result<codex::Server, String> },
     CodexBound { thread: String, gen: u64, codex_thread: String },
@@ -393,6 +396,12 @@ struct ClaudeRun {
     idle_since: Option<Instant>,
 }
 
+struct AgyRun {
+    session: antigravity::Session,
+    gen: u64,
+    idle_since: Option<Instant>,
+}
+
 struct CodexRun {
     server: codex::Server,
     gen: u64,
@@ -417,6 +426,8 @@ struct State {
     turns: HashMap<String, Turn>,
     approvals: HashMap<String, OpenApproval>,
     claude: HashMap<String, ClaudeRun>,
+    /// Antigravity chats (one `agy acp` each).
+    agy: HashMap<String, AgyRun>,
     codex: Option<CodexRun>,
     codex_starting: bool,
     /// Threads waiting for the Codex server: (thread, prompt).
@@ -583,6 +594,7 @@ impl State {
             turns: HashMap::new(),
             approvals: HashMap::new(),
             claude: HashMap::new(),
+            agy: HashMap::new(),
             codex: None,
             codex_starting: false,
             codex_queue: Vec::new(),
@@ -686,6 +698,9 @@ impl State {
         for (_, mut run) in self.claude.drain() {
             run.session.stop();
         }
+        for (_, mut run) in self.agy.drain() {
+            run.session.stop();
+        }
         for w in self.waits.drain(..) {
             let _ = w.reply.send(Err("Billable is closing.".into()));
         }
@@ -744,6 +759,17 @@ impl State {
                         self.claude.remove(&thread);
                     }
                     self.driver_event(&thread, ev);
+                }
+            }
+            Cmd::Antigravity { thread, gen, ev } => {
+                if self.agy.get(&thread).is_some_and(|r| r.gen == gen) {
+                    if let DriverEvent::Exited { .. } = ev {
+                        self.agy.remove(&thread);
+                    }
+                    match ev {
+                        DriverEvent::Models(models, default) => self.models_reported(antigravity::AGENT_ID, models, default),
+                        ev => self.driver_event(&thread, ev),
+                    }
                 }
             }
             Cmd::Codex { gen, inc } => self.codex_incoming(gen, inc),
@@ -817,6 +843,7 @@ impl State {
             if let Some(mut run) = self.claude.remove(&thread) {
                 run.session.stop();
             }
+            self.drop_agy(&thread);
             self.finish_turn(&thread, TurnStatus::Stopped, None, None);
         }
         // Idle Claude Code processes
@@ -825,6 +852,10 @@ impl State {
             if let Some(mut run) = self.claude.remove(&thread) {
                 run.session.stop();
             }
+        }
+        let idle: Vec<String> = self.agy.iter().filter(|(_, r)| r.idle_since.is_some_and(|t| now.duration_since(t) > IDLE_LIMIT)).map(|(id, _)| id.clone()).collect();
+        for thread in idle {
+            self.drop_agy(&thread);
         }
         self.sign_ins.retain(|_, (_, at)| now.duration_since(*at) < SIGN_IN_LIMIT);
         self.keeper.set(!self.turns.is_empty());
@@ -998,7 +1029,12 @@ impl State {
             return;
         }
         self.refreshing = true;
-        let opts = discovery::Options { claude_bin: self.cfg.claude_bin.clone(), codex_bin: self.cfg.codex_bin.clone(), login_shell: self.cfg.login_shell };
+        let opts = discovery::Options {
+            claude_bin: self.cfg.claude_bin.clone(),
+            codex_bin: self.cfg.codex_bin.clone(),
+            antigravity_bin: self.cfg.antigravity_bin.clone(),
+            login_shell: self.cfg.login_shell,
+        };
         let (tx, cached) = (self.tx.clone(), self.agents.clone());
         std::thread::spawn(move || {
             let (agents, bins) = discovery::detect(&opts, &cached);
@@ -1116,8 +1152,8 @@ impl State {
     }
 
     fn check_agent(&self, agent: &str) -> Result<(), ProtoError> {
-        if agent != claude::AGENT_ID && agent != codex::AGENT_ID {
-            return Err(ProtoError::bad_request("This Mac runs Claude Code and Codex only."));
+        if agent != claude::AGENT_ID && agent != codex::AGENT_ID && agent != antigravity::AGENT_ID {
+            return Err(ProtoError::bad_request("This Mac runs Claude Code, Codex and Antigravity only."));
         }
         if !self.agents_ready && self.agents.is_empty() {
             return Err(ProtoError::failed("Billable is still looking for your agents. Try again in a moment."));
@@ -1144,6 +1180,10 @@ impl State {
             Some("orchestrator") => Some(ThreadRole::Orchestrator),
             Some(_) => return Err(ProtoError::bad_request("A new chat can only be an orchestrator.")),
         };
+        // A coordinator's helpers run through the billable server, which Antigravity isn't given.
+        if role.is_some() && p.agent == antigravity::AGENT_ID {
+            return Err(ProtoError::bad_request("Coordinators run on Claude Code or Codex."));
+        }
         let now = now_iso();
         let t = Thread {
             id: new_id("t"),
@@ -1262,6 +1302,7 @@ impl State {
         if let Some(mut run) = self.claude.remove(id) {
             run.session.stop();
         }
+        self.drop_agy(id);
         self.forget_repo_state(id);
         if let Some(c) = self.codex.as_mut() {
             c.loaded.remove(id);
@@ -1526,6 +1567,7 @@ impl State {
             if let Some(mut run) = self.claude.remove(&t.id) {
                 run.session.stop();
             }
+            self.drop_agy(&t.id);
             if let Some(c) = self.codex.as_mut() {
                 c.loaded.remove(&t.id);
             }
@@ -1642,6 +1684,10 @@ impl State {
                 self.follow_up_later(steer);
             }
             return;
+        }
+        // Antigravity takes one prompt at a time: the message starts the next turn.
+        if turn.agent == antigravity::AGENT_ID {
+            return self.follow_up_later(steer);
         }
         let codex_turn = turn.codex_turn.clone();
         let target = self.codex.as_ref().and_then(|c| c.loaded.get(&steer.thread).map(|ct| (c.server.peer.clone(), ct.clone())));
@@ -1785,6 +1831,8 @@ impl State {
         };
         if agent == claude::AGENT_ID {
             self.start_claude(thread, prompt, model, effort, session, &cwd);
+        } else if agent == antigravity::AGENT_ID {
+            self.start_agy(thread, prompt, model, effort, session, &cwd);
         } else {
             self.start_codex(thread, prompt);
         }
@@ -1834,6 +1882,49 @@ impl State {
         });
         if let Some(Err(e)) = sent {
             self.finish_turn(thread, TurnStatus::Failed, Some(format!("Couldn't reach Claude Code ({e}).")), None);
+        }
+    }
+
+    fn drop_agy(&mut self, thread: &str) {
+        if let Some(mut run) = self.agy.remove(thread) {
+            run.session.stop();
+        }
+    }
+
+    fn start_agy(&mut self, thread: &str, prompt: &str, model: String, effort: Option<String>, session: Option<String>, cwd: &Path) {
+        let Some(bin) = self.bins.antigravity.clone() else {
+            return self.finish_turn(thread, TurnStatus::Failed, Some("Antigravity isn't installed on this Mac.".into()), None);
+        };
+        let (notes, read_only) = self.notes_for(thread);
+        let launch = antigravity::Launch { model, effort, resume: session, mcp_url: self.mcp_url(), notes, read_only };
+        // A changed model, level, memory or connector starts a fresh process
+        // (the session loads again).
+        let reuse = self.agy.get_mut(thread).is_some_and(|r| {
+            let l = &r.session.launch;
+            l.model == launch.model && l.effort == launch.effort && l.mcp_url == launch.mcp_url && l.notes == launch.notes && l.read_only == launch.read_only && r.session.alive()
+        });
+        if !reuse {
+            self.drop_agy(thread);
+            self.next_gen += 1;
+            let gen = self.next_gen;
+            let (tx, id) = (self.tx.clone(), thread.to_string());
+            let sink: antigravity::Sink = Arc::new(move |ev| {
+                let _ = tx.send(Cmd::Antigravity { thread: id.clone(), gen, ev });
+            });
+            match antigravity::Session::start(&bin, cwd, launch, sink) {
+                Ok(session) => {
+                    self.agy.insert(thread.to_string(), AgyRun { session, gen, idle_since: None });
+                }
+                Err(e) => return self.finish_turn(thread, TurnStatus::Failed, Some(format!("Antigravity didn't start ({e}).")), None),
+            }
+        }
+        let images = self.turns.get(thread).map(|t| t.images.clone()).unwrap_or_default();
+        let sent = self.agy.get_mut(thread).map(|r| {
+            r.idle_since = None;
+            r.session.send(prompt, &images)
+        });
+        if let Some(Err(e)) = sent {
+            self.finish_turn(thread, TurnStatus::Failed, Some(format!("Couldn't reach Antigravity ({e}).")), None);
         }
     }
 
@@ -2288,6 +2379,10 @@ impl State {
             if let Some(run) = self.claude.get_mut(&a.thread) {
                 let _ = run.session.answer(&a.native, decision);
             }
+        } else if a.agent == antigravity::AGENT_ID {
+            if let Some(run) = self.agy.get_mut(&a.thread) {
+                let _ = run.session.answer(&a.native, decision);
+            }
         } else if let (Some(c), Some((kind, id))) = (self.codex.as_ref(), codex::parse_native(&a.native)) {
             let _ = c.server.peer.respond(&id, codex::answer_result(kind, decision));
         }
@@ -2338,6 +2433,13 @@ impl State {
                 }
                 None => self.finish_turn(thread, TurnStatus::Stopped, None, None),
             }
+        } else if agent == antigravity::AGENT_ID {
+            match self.agy.get_mut(thread) {
+                Some(run) => {
+                    let _ = run.session.interrupt();
+                }
+                None => self.finish_turn(thread, TurnStatus::Stopped, None, None),
+            }
         } else if let Some(ct) = codex_turn {
             self.interrupt_codex(thread, &ct);
         } else if self.codex.is_none() && !self.codex_starting {
@@ -2360,6 +2462,7 @@ impl State {
             if let Some(mut run) = self.claude.remove(thread) {
                 run.session.stop();
             }
+            self.drop_agy(thread);
             if let Some(c) = self.codex.as_mut() {
                 c.loaded.remove(thread);
             }
@@ -2394,6 +2497,9 @@ impl State {
             self.add_item(thread, Some(&turn.id), ItemKind::Error, Some(message), |_| {});
         }
         if let Some(run) = self.claude.get_mut(thread) {
+            run.idle_since = Some(Instant::now());
+        }
+        if let Some(run) = self.agy.get_mut(thread) {
             run.idle_since = Some(Instant::now());
         }
         let Ok(Some(mut t)) = self.store.thread(thread) else {
@@ -3397,6 +3503,10 @@ impl State {
             if let Some(mut run) = self.claude.remove(&t) {
                 run.session.stop();
             }
+        }
+        let idle: Vec<String> = self.agy.keys().filter(|t| !self.turns.contains_key(*t)).cloned().collect();
+        for t in idle {
+            self.drop_agy(&t);
         }
         if let Some(c) = self.codex.as_mut() {
             let busy: Vec<String> = self.turns.keys().cloned().collect();
