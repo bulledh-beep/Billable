@@ -31,6 +31,9 @@ use crate::{
 
 /// How often Billable checks for another Mac's changes.
 const CHECK_MS: i64 = 30_000;
+/// The same while the quick check watches for them (`billable_agents::pulse`):
+/// it says when there's a new copy, so this is only a safety net.
+const WATCHED_CHECK_MS: i64 = 10 * 60_000;
 /// After a change here, wait this long for more before saving.
 const SETTLE_MS: i64 = 4_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -89,6 +92,10 @@ struct Run {
     choice: Option<Choice>,
     /// What the view's cookies last said.
     linked_cookie: Option<bool>,
+    /// The newest copy the quick check has told of.
+    told_version: Option<u32>,
+    /// The next check was put off because the quick check is watching.
+    watched: bool,
 }
 
 thread_local! {
@@ -194,7 +201,22 @@ fn loop_step(cx: &mut App) {
 
     let now = now_ms();
     let rev = store::rev(cx);
+    let news = billable_agents::pulse::latest();
     with(|r| {
+        match news {
+            // Not while busy: the round in progress sets its own next check.
+            Some(news) if !r.busy && r.told_version != Some(news.data_version) => {
+                r.told_version = Some(news.data_version);
+                r.next_check_at = r.next_check_at.min(now);
+            }
+            // Nobody watches any more: back to the timer.
+            None if r.watched => {
+                r.watched = false;
+                r.told_version = None;
+                r.next_check_at = r.next_check_at.min(now + CHECK_MS);
+            }
+            _ => {}
+        }
         if rev != r.last_rev {
             r.last_rev = rev;
             r.changed_at = Some(now);
@@ -207,6 +229,17 @@ fn loop_step(cx: &mut App) {
     let due = with(|r| !r.busy && now >= r.next_check_at);
     if due {
         check(cx);
+    }
+}
+
+/// When to look again with nothing to do.
+fn quiet_check_ms() -> i64 {
+    let watched = billable_agents::pulse::latest().is_some();
+    with(|r| r.watched = watched);
+    if watched {
+        WATCHED_CHECK_MS
+    } else {
+        CHECK_MS
     }
 }
 
@@ -341,12 +374,12 @@ fn act(cx: &mut App, origin: String, token: String, remote: RemoteState, local: 
     match step {
         Step::Nothing => {
             in_step(cx, saved.synced_at.clone().or_else(|| Some(now_iso())));
-            Some(CHECK_MS)
+            Some(quiet_check_ms())
         }
         Step::Adopt { version, hash } => {
             remember(&dir, version, hash);
             in_step(cx, Some(now_iso()));
-            Some(CHECK_MS)
+            Some(quiet_check_ms())
         }
         Step::Conflict { first_time } => {
             let other = remote.as_ref().and_then(|r| r.device_label.clone()).unwrap_or_else(|| "your other Mac".into());

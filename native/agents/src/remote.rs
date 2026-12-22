@@ -1,11 +1,14 @@
 //! The remote link (Stage 2): the website and phone reach this Mac's engine
-//! through FeedHQ's relay. Billable long-polls its inbox for requests and
+//! through FeedHQ's relay. Billable collects requests from its inbox and
 //! posts replies and events to its outbox, with its phone-sync token
 //! (`Authorization: Bearer bhq_…`).
 //!
-//! - `GET /api/agents/remote/inbox?after=<cursor>&wait=25` → `{ ok, requests, cursor }`.
-//!   Delivery is at least once, so requests are de-duplicated by id. Each
-//!   poll marks the Mac online, so polling never pauses while connected.
+//! - `GET /api/agents/remote/inbox?after=<cursor>&wait=<0–25>` → `{ ok, requests, cursor, pulse }`.
+//!   Delivery is at least once, so requests are de-duplicated by id. With
+//!   `pulse` the Mac waits on the quick check ([`crate::pulse`]) and comes
+//!   here with `wait=0` only when it says something is waiting; without it,
+//!   it long-polls (`wait=25`). Either marks the Mac online, so neither
+//!   pauses while connected.
 //! - `POST /api/agents/remote/outbox` `{ messages }`: at most 200 per call,
 //!   sent every ~250 ms while there's something to send; a body stays under
 //!   1 MB and each message under 256 KB.
@@ -22,12 +25,22 @@ use std::{
 
 use serde_json::{json, Value};
 
+use crate::pulse::{self, Answer, Source};
+
 pub const BATCH_EVERY: Duration = Duration::from_millis(250);
 pub const MAX_PER_CALL: usize = 200;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_BODY_BYTES: usize = 900 * 1024;
 const MAX_QUEUED: usize = 5000;
 const POLL_WAIT_S: u64 = 25;
+/// How often the quick check asks, and for a while after a request, when more
+/// are likely. Both well inside the 45 s FeedHQ counts a Mac as online.
+const QUICK_IDLE: Duration = Duration::from_secs(5);
+const QUICK_BUSY: Duration = Duration::from_secs(2);
+const BUSY_FOR: Duration = Duration::from_secs(3 * 60);
+/// Long-poll this long when the quick check isn't there or keeps failing, then try it again.
+const WITHOUT_QUICK: Duration = Duration::from_secs(10 * 60);
+const QUICK_TRIES: u32 = 5;
 
 /// What the link needs from the engine.
 pub trait RemoteEngine: Send + Sync + 'static {
@@ -177,12 +190,60 @@ fn refused(state: &AtomicU8, stop: &AtomicBool) {
 }
 
 fn poll_inbox(engine: &dyn RemoteEngine, origin: &str, token: &str, stop: &AtomicBool, state: &AtomicU8) {
+    collect_requests(engine, origin, token, stop, state);
+    // Nobody asks any more: the parts that lean on the answers check for themselves.
+    pulse::publish(None);
+}
+
+fn collect_requests(engine: &dyn RemoteEngine, origin: &str, token: &str, stop: &AtomicBool, state: &AtomicU8) {
     let http = agent(Duration::from_secs(POLL_WAIT_S + 15));
+    let quick_http = agent(Duration::from_secs(10));
     let mut cursor: Option<String> = None;
     let mut seen = Seen::new();
     let mut failures = 0u32;
+    // Where the quick check is, once FeedHQ has said, and until when to do without it.
+    let mut quick: Option<Source> = None;
+    let mut without_until: Option<Instant> = None;
+    let mut quick_failures = 0u32;
+    let mut busy_until = Instant::now();
+    let mut first = true;
+    // The inbox has (or may have) something. Stays set until it answers, so a
+    // request handed out in a reply that got lost is asked for again.
+    let mut collect = true;
     while !stop.load(Ordering::SeqCst) {
-        let mut url = format!("{origin}/api/agents/remote/inbox?wait={POLL_WAIT_S}");
+        let source = quick.as_ref().filter(|_| without_until.is_none_or(|until| Instant::now() >= until));
+        if let (Some(source), false) = (source, collect) {
+            match pulse::ask(&quick_http, source, token) {
+                Answer::News(news) => {
+                    quick_failures = 0;
+                    pulse::publish(Some(news));
+                    if news.waiting {
+                        collect = true;
+                    } else {
+                        nap(if Instant::now() < busy_until { QUICK_BUSY } else { QUICK_IDLE }, stop);
+                    }
+                }
+                // Refused: the inbox has the last word, and stops the link if it agrees.
+                Answer::Refused | Answer::Unavailable => {
+                    pulse::publish(None);
+                    without_until = Some(Instant::now() + WITHOUT_QUICK);
+                }
+                Answer::Failed => {
+                    quick_failures += 1;
+                    if quick_failures >= QUICK_TRIES {
+                        quick_failures = 0;
+                        pulse::publish(None);
+                        without_until = Some(Instant::now() + WITHOUT_QUICK);
+                    } else {
+                        nap(backoff(quick_failures), stop);
+                    }
+                }
+            }
+            continue;
+        }
+        // The first ask only learns the cursor and where the quick check is.
+        let wait = if first || source.is_some() { 0 } else { POLL_WAIT_S };
+        let mut url = format!("{origin}/api/agents/remote/inbox?wait={wait}");
         if let Some(c) = &cursor {
             url.push_str(&format!("&after={}", crate::util::url_encode(c)));
         }
@@ -195,8 +256,17 @@ fn poll_inbox(engine: &dyn RemoteEngine, origin: &str, token: &str, stop: &Atomi
         match outcome {
             Ok((200, body)) => {
                 failures = 0;
+                first = false;
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                for req in v.get("requests").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let requests = v.get("requests").and_then(Value::as_array).cloned().unwrap_or_default();
+                if !requests.is_empty() {
+                    busy_until = Instant::now() + BUSY_FOR;
+                } else if wait == 0 && collect && quick.is_some() {
+                    // Said to be waiting, and wasn't: never ask in a tight loop.
+                    nap(QUICK_BUSY, stop);
+                }
+                collect = false;
+                for req in requests {
                     let id = req.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                     if id.is_empty() || seen.first(&id) {
                         engine.submit_remote(req.to_string());
@@ -207,6 +277,7 @@ fn poll_inbox(engine: &dyn RemoteEngine, origin: &str, token: &str, stop: &Atomi
                     Some(Value::Number(n)) => cursor = Some(n.to_string()),
                     _ => {}
                 }
+                quick = Source::from_reply(&v);
             }
             Ok((401, _)) => return refused(state, stop),
             Ok((429, _)) | Ok(_) | Err(_) => {
@@ -379,7 +450,7 @@ mod tests {
         assert_eq!(link.state(), RemoteState::Refused);
         assert_eq!(*engine.got.lock().unwrap(), vec!["r1".to_string(), "r2".to_string()]);
         let polls = polls.lock().unwrap();
-        assert_eq!(polls[0], "/api/agents/remote/inbox?wait=25");
+        assert_eq!(polls[0], "/api/agents/remote/inbox?wait=0");
         assert_eq!(polls[1], "/api/agents/remote/inbox?wait=25&after=5");
         assert_eq!(polls[2], "/api/agents/remote/inbox?wait=25&after=7");
         let batches = batches.lock().unwrap();
@@ -390,6 +461,83 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(engine.detached.load(Ordering::SeqCst));
+    }
+
+    /// A FeedHQ with the quick check. `pulses` are its answers in turn (the last
+    /// one repeats); the inbox hands out r1 when asked after the first time,
+    /// losing its first reply on the way.
+    fn fake_quick(pulses: Vec<(u16, Value)>) -> (String, Log<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        let calls: Log<String> = Arc::default();
+        let (log, base) = (calls.clone(), origin.clone());
+        std::thread::spawn(move || {
+            let (mut asked, mut inbox) = (0usize, 0usize);
+            for s in l.incoming() {
+                let s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                let Ok(Some(req)) = read_request(&mut r) else { continue };
+                log.lock().unwrap().push(req.path.clone());
+                if req.path == "/pulse" {
+                    assert_eq!(req.header("apikey"), Some("public"));
+                    let v: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(v["p_token"], "bhq_quick");
+                    let (status, body) = &pulses[asked.min(pulses.len() - 1)];
+                    asked += 1;
+                    write_response(&mut w, *status, &[], body.to_string().as_bytes(), false).unwrap();
+                } else if req.path.starts_with("/api/agents/remote/inbox") {
+                    inbox += 1;
+                    let requests = if inbox == 3 { json!([{"v":1,"type":"request","id":"r1","method":"hello","params":{}}]) } else { json!([]) };
+                    if inbox == 2 {
+                        write_response(&mut w, 502, &[], b"", false).unwrap();
+                        continue;
+                    }
+                    let body = json!({"ok":true,"requests":requests,"cursor":inbox.to_string(),"pulse":{"url":format!("{base}/pulse"),"key":"public"}});
+                    write_response(&mut w, 200, &[], body.to_string().as_bytes(), false).unwrap();
+                } else {
+                    write_response(&mut w, 200, &[], br#"{"ok":true}"#, false).unwrap();
+                }
+            }
+        });
+        (origin, calls)
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(15), "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// One test: the answers are shared by the whole process.
+    #[test]
+    fn waits_on_the_quick_check_and_falls_back_without_it() {
+        let engine = || Arc::new(FakeEngine { got: Mutex::default(), tx: Mutex::default(), detached: AtomicBool::new(false) });
+        let inboxes = |calls: &Log<String>| calls.lock().unwrap().iter().filter(|p| p.contains("/inbox")).cloned().collect::<Vec<_>>();
+
+        // Something waits at once; then quiet.
+        let quiet = json!({"status":"ok","waiting":false,"actions":true,"data_version":7});
+        let (origin, calls) = fake_quick(vec![(200, json!({"status":"ok","waiting":true,"actions":false,"data_version":7})), (200, quiet)]);
+        let e = engine();
+        let link = RemoteLink::start(e.clone(), &origin, "bhq_quick");
+        until("r1 arrives", || !e.got.lock().unwrap().is_empty());
+        until("a quiet answer", || pulse::latest().is_some_and(|n| n.actions && n.data_version == 7 && !n.waiting));
+        std::thread::sleep(Duration::from_millis(500));
+        // The first ask, the lost reply, and the one that brought r1: never held open, and none while quiet.
+        assert_eq!(inboxes(&calls), ["/api/agents/remote/inbox?wait=0", "/api/agents/remote/inbox?wait=0&after=1", "/api/agents/remote/inbox?wait=0&after=1"]);
+        assert_eq!(link.state(), RemoteState::Running);
+        link.stop();
+        until("the answers are dropped", || pulse::latest().is_none());
+
+        // A database without it: long-polls, as before.
+        let (origin, calls) = fake_quick(vec![(404, json!({"code":"PGRST202"}))]);
+        let link = RemoteLink::start(engine(), &origin, "bhq_quick");
+        until("a long poll", || inboxes(&calls).iter().any(|p| p.contains("wait=25")));
+        assert_eq!(calls.lock().unwrap().iter().filter(|p| *p == "/pulse").count(), 1);
+        assert!(pulse::latest().is_none());
+        link.stop();
     }
 
     #[test]
