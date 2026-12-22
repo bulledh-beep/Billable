@@ -88,7 +88,7 @@ impl Git {
     }
 
     fn command(&self, dir: &Path) -> Command {
-        let mut cmd = Command::new(&self.bin);
+        let mut cmd = process::command(&self.bin);
         cmd.current_dir(dir)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")

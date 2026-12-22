@@ -480,7 +480,7 @@ fn device_name() -> Option<String> {
         .map(|o| o.stdout.trim().to_string())
         .filter(|n| !n.is_empty());
     out.or_else(|| {
-        crate::process::run_with_timeout(&mut std::process::Command::new("hostname"), Duration::from_secs(2))
+        crate::process::run_with_timeout(&mut crate::process::command("hostname"), Duration::from_secs(2))
             .map(|o| o.stdout.trim().trim_end_matches(".local").to_string())
             .filter(|n| !n.is_empty())
     })

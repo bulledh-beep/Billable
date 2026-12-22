@@ -6,13 +6,30 @@
 //! shell. Every child gets the widened PATH.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
 };
+
+/// A command to run `program` with no window of its own. Billable has no
+/// console, so on Windows every console program it starts (claude, codex,
+/// node, git, hostname) would otherwise open a terminal window. What those
+/// programs start in turn shares their hidden console. Start programs with
+/// this rather than `Command::new`; a test below checks.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 fn home() -> Option<PathBuf> {
     crate::util::home_dir()
@@ -80,7 +97,7 @@ fn login_shell_path() -> Option<String> {
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
     // Markers, because interactive shells may print greetings around it.
     let script = "printf '__BILLABLE_PATH__%s__END__' \"$PATH\"";
-    let found = run_with_timeout(Command::new(&shell).args(["-lic", script]), Duration::from_secs(5)).and_then(|out| {
+    let found = run_with_timeout(command(&shell).args(["-lic", script]), Duration::from_secs(5)).and_then(|out| {
         let start = out.stdout.find("__BILLABLE_PATH__")? + "__BILLABLE_PATH__".len();
         let end = out.stdout[start..].find("__END__")? + start;
         Some(out.stdout[start..end].to_string()).filter(|p| !p.is_empty())
@@ -190,11 +207,11 @@ pub fn agent_command(binary: &Path, cwd: &Path) -> Command {
         // can't safely take a prompt or JSON as arguments (Rust refuses
         // them). Run the script it points at with its interpreter instead.
         Some((program, script)) => {
-            let mut c = Command::new(program);
+            let mut c = command(program);
             c.arg(script);
             c
         }
-        None => Command::new(binary),
+        None => command(binary),
     };
     cmd.current_dir(cwd).env("PATH", child_path(Some(binary)));
     cmd
@@ -311,13 +328,31 @@ mod tests {
         };
         assert!(find_binary(shell, false).is_some());
         assert!(find_binary("definitely-not-a-program-xyz", false).is_none());
-        let out = run_with_timeout(Command::new(shell).args([flag, script]), Duration::from_secs(5)).unwrap();
+        let out = run_with_timeout(command(shell).args([flag, script]), Duration::from_secs(5)).unwrap();
         assert_eq!(out.status, Some(3));
         assert_eq!(out.stdout.trim(), "out");
         assert_eq!(out.stderr.trim(), "err");
         let started = Instant::now();
-        assert!(run_with_timeout(Command::new(shell).args([flag, sleep]), Duration::from_millis(200)).is_none());
+        assert!(run_with_timeout(command(shell).args([flag, sleep]), Duration::from_millis(200)).is_none());
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// Only macOS's own tools (`/usr/…`, never run on Windows) may be started
+    /// without `command`, which keeps terminal windows from opening there.
+    #[test]
+    fn programs_start_through_command() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let direct = concat!("Command::", "new(");
+        let mut found = Vec::new();
+        for file in std::fs::read_dir(src).unwrap().map(|e| e.unwrap().path()) {
+            for (i, line) in std::fs::read_to_string(&file).unwrap().lines().enumerate() {
+                let own = file.ends_with("process.rs") && line.trim() == format!("let mut cmd = {direct}program);");
+                if line.split(direct).skip(1).any(|rest| !rest.starts_with("\"/usr/")) && !own {
+                    found.push(format!("{}:{}: {}", file.display(), i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(found.is_empty(), "use process::command here:\n{}", found.join("\n"));
     }
 
     /// cmd-shim's Windows shim, as npm writes it for `claude`.

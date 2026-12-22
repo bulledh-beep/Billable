@@ -9,7 +9,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -17,7 +16,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::process::run_with_timeout;
+use crate::process::{command, run_with_timeout};
 
 /// At most this many attachments per message.
 pub const MAX_ATTACHMENTS: usize = 20;
@@ -215,7 +214,7 @@ const MAX_LISTED: usize = 30_000;
 /// Every file under `root`, relative: git's list when it's a repository
 /// (tracked and untracked, ignored left out), else a walk.
 pub fn project_files(root: &Path) -> Vec<String> {
-    let git = run_with_timeout(Command::new("git").args(["-C", &root.to_string_lossy(), "ls-files", "-co", "--exclude-standard"]), Duration::from_secs(5));
+    let git = run_with_timeout(command("git").args(["-C", &root.to_string_lossy(), "ls-files", "-co", "--exclude-standard"]), Duration::from_secs(5));
     if let Some(out) = git.filter(|o| o.status == Some(0)) {
         return out.stdout.lines().filter(|l| !l.is_empty()).take(MAX_LISTED).map(str::to_string).collect();
     }
