@@ -473,6 +473,15 @@ jobs:
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
             [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+            [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+            [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+            [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+            [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
           }
           "@
           $p.Refresh()
@@ -486,7 +495,7 @@ jobs:
           $g = [System.Drawing.Graphics]::FromImage($bmp)
           $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
           $bmp.Save("$env:RUNNER_TEMP\content-tab.png")
-          # Below the title and suite bars: a blank Billable is one colour,
+          # Below the bar at the top: a blank Billable is one colour,
           # a page from FeedHQ is many.
           $colours = @{}
           for ($y = [int]($hgt * 0.3); $y -lt $hgt - 10; $y += 4) {
@@ -494,6 +503,39 @@ jobs:
           }
           Write-Output "Content tab: window $w x $hgt, $($colours.Count) colours below the bars"
           if ($colours.Count -lt 12) { throw "the Content tab is blank: FeedHQ's view doesn't show" }
+
+          # Billable's bar is the title bar: Windows must see its buttons as
+          # the real ones and the bar as the caption, and they must work.
+          # (Points are from the client area's top right corner.)
+          function Point-At([int]$fromRight, [int]$y) {
+            $c = New-Object Win+RECT
+            [Win]::GetClientRect($h, [ref]$c) | Out-Null
+            $o = New-Object Win+POINT
+            [Win]::ClientToScreen($h, [ref]$o) | Out-Null
+            $x = $o.X + $c.R - $fromRight; $sy = $o.Y + $y
+            # Twice: the first move tells Billable where the mouse is.
+            [Win]::SetCursorPos($x - 1, $sy) | Out-Null
+            Start-Sleep -Milliseconds 400
+            [Win]::SetCursorPos($x, $sy) | Out-Null
+            Start-Sleep -Milliseconds 400
+            return [int][Win]::SendMessage($h, 0x84, [IntPtr]::Zero, [IntPtr](($sy -shl 16) -bor ($x -band 0xffff)))
+          }
+          function Click { [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Seconds 2 }
+          $hits = [ordered]@{ close = (Point-At 24 24); maximise = (Point-At 67 24); minimise = (Point-At 109 24); timer = (Point-At 180 24); bar = (Point-At 400 24) }
+          Write-Output "Top of the window: $($hits | ConvertTo-Json -Compress)"
+          if ($hits.close -ne 20 -or $hits.maximise -ne 9 -or $hits.minimise -ne 8) { throw "Windows doesn't see Billable's window buttons" }
+          if ($hits.timer -ne 1) { throw "the timer button is taken for the title bar" }
+          if ($hits.bar -ne 2) { throw "Billable's bar doesn't move the window" }
+          $was = [Win]::IsZoomed($h)
+          Point-At 67 24 | Out-Null; Click
+          if ([Win]::IsZoomed($h) -eq $was) { throw "the maximise button did nothing" }
+          Point-At 67 24 | Out-Null; Click
+          if ([Win]::IsZoomed($h) -ne $was) { throw "the restore button did nothing" }
+          Point-At 109 24 | Out-Null; Click
+          if (-not [Win]::IsIconic($h)) { throw "the minimise button did nothing" }
+          [Win]::ShowWindow($h, 9) | Out-Null
+          Start-Sleep -Seconds 2
+          Write-Output "Window buttons: maximise, restore and minimise work"
           Stop-Process -Id $p.Id -Force
           $uninstall = "$env:LOCALAPPDATA\Programs\Billable\unins000.exe"
           Start-Process -FilePath $uninstall -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait

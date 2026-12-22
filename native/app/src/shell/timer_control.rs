@@ -87,6 +87,7 @@ impl Render for TimerControl {
             let seconds = timer::elapsed_seconds(&entry);
             let earned = timer::earned(&entry, seconds);
             let (fg2, fg) = (t.fg2, t.fg);
+            let (show_project, show_earned) = super::caption::timer_room(window);
             let mut pill = div()
                 .flex()
                 .items_center()
@@ -97,7 +98,7 @@ impl Render for TimerControl {
                 .rounded_full()
                 .bg(if paused { t.fg.opacity(0.06) } else { t.accent.opacity(0.13) })
                 .child(stopwatch_dial(&t, seconds, 22.0, paused))
-                .child(
+                .children(show_project.then(|| {
                     div()
                         .id("timer-project")
                         .max_w(px(170.))
@@ -106,10 +107,10 @@ impl Render for TimerControl {
                         .text_color(fg2)
                         .hover(move |s| s.text_color(fg))
                         .on_click(|_, w, cx| navigate(Route::Time { action_new: false }, w, cx))
-                        .child(text(entry.project_name.clone().unwrap_or_else(|| "Timer".into()), 13.0, 600, fg2).text_color(fg2)),
-                )
+                        .child(text(entry.project_name.clone().unwrap_or_else(|| "Timer".into()), 13.0, 600, fg2).text_color(fg2))
+                }))
                 .child(figures(timer::elapsed_text(seconds), 16.0, if paused { t.fg3 } else { t.fg }).line_height(px(16.)));
-            if earned > 0.0 {
+            if show_earned && earned > 0.0 {
                 pill = pill.child(figures(format!("+{}", money(earned)), 15.0, t.green).line_height(px(15.)));
             }
             pill = pill.child(div().w(px(1.)).h(r(3.5)).bg(t.line_strong).mx(r(0.5)));

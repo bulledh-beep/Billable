@@ -102,10 +102,11 @@ pub fn open_main_window(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         // The Mac draws Billable under a see-through title bar with the traffic
-        // lights inset; Windows keeps its own title bar and buttons.
+        // lights inset; on Windows Billable's bar is the title bar, with
+        // its own window buttons (shell/caption.rs).
         titlebar: Some(TitlebarOptions {
             title: Some("Billable".into()),
-            appears_transparent: cfg!(target_os = "macos"),
+            appears_transparent: cfg!(target_os = "macos") || shell::caption::OURS,
             traffic_light_position: Some(point(px(16.), px(18.))),
         }),
         window_min_size: Some(size(px(960.), px(600.))),
