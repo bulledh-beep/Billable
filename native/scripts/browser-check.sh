@@ -1,6 +1,7 @@
 #!/bin/bash
 # Tries FeedHQ's own Chrome profile and pictures with password boxes painted
 # over, on a real Mac with Chrome (agents/examples/browser_check.rs).
+# For a build Mac: it quits Chrome and leaves a FeedHQ profile behind.
 # Usage: scripts/browser-check.sh <folder for the pictures>
 set -euo pipefail
 OUT="$1"
@@ -18,7 +19,7 @@ HTML
 echo '<!doctype html><body><input type="password" value="hunter22" style="width:300px;height:30px">' > "$WORK/frame.html"
 (cd "$WORK" && exec python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1) &
 SERVER=$!
-trap 'kill $SERVER; pgrep -lf "Google Chrome" | cut -c1-200 | head -5' EXIT
+trap 'kill $SERVER; pgrep -lf "Google Chrome" | cut -c1-200 | head -5; pkill -x "Google Chrome"' EXIT
 cargo build -p billable-agents --example browser_check
 # A plain Chrome first: slow or stuck here is the build Mac, not Billable.
 xattr -p com.apple.quarantine "/Applications/Google Chrome.app" 2>/dev/null | sed 's/^/quarantined: /' || true
@@ -35,12 +36,10 @@ look plain
 pgrep -f "user-data-dir=$WORK/plain" | xargs kill 2>/dev/null || true
 sleep 3
 # Browsers send every name under .localhost to this Mac.
-perl -e 'alarm 300; exec @ARGV' target/debug/examples/browser_check "$OUT" "http://app.localhost:8765/" "app.localhost" || FAILED=1
+perl -e 'alarm 300; exec @ARGV' target/debug/examples/browser_check "$OUT" "http://app.localhost:8765/" || FAILED=1
 look after
 for P in painted plain-page; do [ -f "$OUT/$P.jpg" ] && { cp "$OUT/$P.jpg" "$WORK/s.jpg"; sips -Z 900 -s formatOptions 50 "$WORK/s.jpg" >/dev/null; echo "PICTURE $P"; base64 -b 180 -i "$WORK/s.jpg"; echo "END $P"; }; done
 if [ -n "${FAILED:-}" ]; then
-  P=$(pgrep -f "MacOS/Google Chrome --profile-directory" | head -1)
-  [ -n "$P" ] && sample "$P" 2 -mayDie 2>/dev/null | sed -n '1,60p'
   exit 1
 fi
 ls -la "$OUT" "$HOME/Library/Application Support/Google/Chrome/FeedHQ" | head -40

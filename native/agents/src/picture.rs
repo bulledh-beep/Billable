@@ -95,8 +95,16 @@ fn page_on(site: &str) -> Result<(), String> {
 }
 
 /// Chrome's window showing `site`, with its password boxes painted over.
-pub fn take(site: &str) -> Result<Vec<u8>, String> {
+fn take(site: &str) -> Result<Vec<u8>, String> {
     page_on(site)?;
+    let jpeg = painted()?;
+    // Still the same page, so it's the one that was asked for.
+    page_on(site)?;
+    Ok(jpeg)
+}
+
+/// Chrome's front window as it is, with its password boxes painted over.
+pub fn painted() -> Result<Vec<u8>, String> {
     let r = computer::chrome_window().ok_or("Chrome isn't open on the Mac.")?;
     let mut boxes = password_boxes(LOOK)?;
     let jpeg = match crate::shot::capture(r, takeover::LONG_SIDE, 85) {
@@ -104,8 +112,7 @@ pub fn take(site: &str) -> Result<Vec<u8>, String> {
         None => computer::capture_region(r, takeover::LONG_SIDE, 85)?,
     };
     boxes.extend(password_boxes(LOOK)?);
-    // Still the same page in the same place, so the boxes line up.
-    page_on(site)?;
+    // Still in the same place, so the boxes line up.
     if computer::chrome_window() != Some(r) {
         return Err("Chrome's window moved while the picture was taken. Try again.".into());
     }
