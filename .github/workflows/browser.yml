@@ -23,7 +23,7 @@ concurrency:
 jobs:
   chrome:
     name: Pictures and profile in Chrome
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     defaults:
       run:
