@@ -574,7 +574,11 @@ signed-in user's session. Both are scoped to the one user.
   Mac hasn't polled in 45 s.
 - `GET /api/agents/remote/inbox?after=<cursor>` (Bearer bhq_) long-polls up to
   25 s; returns `{ requests: Envelope[], cursor }` and marks them delivered;
-  also records the Mac as online (`last_seen_at`).
+  also records the Mac as online (`last_seen_at`). The reply's
+  `pulse: { url, key }` is the quick check: Billable (2.17.0+) asks it, with
+  its token, every 2–5 s for `{ status, waiting, actions, data_version }` and
+  calls the inbox with `wait=0` only when `waiting` is true. Without `pulse`,
+  or when it isn't there, it long-polls.
 - `POST /api/agents/remote/outbox` (Bearer bhq_) body
   `{ messages: Envelope[] }` (replies and events, at most 200 per call, batched
   every ~250 ms while streaming). Stored in `agent_remote_messages`.

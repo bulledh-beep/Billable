@@ -48,6 +48,9 @@ const DEFAULT_INTERVAL_S: i64 = 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(8);
 const CHANGE_POLL_MS: i64 = 3_000;
+/// Between syncs with nothing new, while the quick check watches for the
+/// phone's changes (`billable_agents::pulse`).
+const WATCHED_INTERVAL_S: f64 = 60.0;
 const LOOP_MS: u64 = 250;
 /// utils/contentHq.ts `CONTENT_HQ_DEFAULT_URL`
 pub const CONTENT_HQ_DEFAULT_URL: &str = "https://feedhq.app";
@@ -159,6 +162,8 @@ struct State {
     mac: Option<MacRoles>,
     /// Changes made in Settings, sent with the next sync.
     roles_out: serde_json::Map<String, Value>,
+    /// The quick check's answer last acted on.
+    news_at: Option<std::time::Instant>,
 }
 
 /// What this Mac does (FeedHQ's "What each Mac does"), from each sync's
@@ -824,6 +829,8 @@ fn handle_reply(cx: &mut App, c: &Conn, prepared: Prepared, reply: Reply) -> any
     }
     let next = js_number(json.get("nextSyncSeconds"));
     let secs = if next.is_finite() { next.clamp(10.0, 300.0) } else { DEFAULT_INTERVAL_S as f64 };
+    // The quick check starts a sync as soon as the phone sends something.
+    let secs = if billable_agents::pulse::latest().is_some() { secs.max(WATCHED_INTERVAL_S) } else { secs };
     Ok(Some((secs * 1000.0) as i64))
 }
 
@@ -1166,6 +1173,13 @@ pub fn start(cx: &mut App) {
                         s.failures = 0;
                     });
                     schedule(2_000);
+                }
+                // A change from the phone is waiting: collect it now, once per answer.
+                if let Some(news) = billable_agents::pulse::latest().filter(|news| news.actions) {
+                    // (Not while syncs are failing: those wait out their backoff.)
+                    if with(|s| s.news_at.replace(news.at) != Some(news.at) && s.failures == 0) {
+                        schedule(0);
+                    }
                 }
                 let now = now_ms();
                 if now - last_poll >= CHANGE_POLL_MS {

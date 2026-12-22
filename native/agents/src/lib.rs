@@ -22,6 +22,7 @@ pub mod orchestrator;
 pub mod process;
 pub mod protocol;
 pub mod relay;
+pub mod pulse;
 pub mod remote;
 pub mod rtc;
 pub mod secrets;
