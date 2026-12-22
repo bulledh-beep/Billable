@@ -171,6 +171,12 @@ impl Git {
         let temp = std::env::temp_dir().join(format!("feedhq-index-{}", hex(&random_bytes(6))));
         if real.is_file() {
             std::fs::copy(&real, &temp).map_err(|e| format!("Couldn't copy git's index ({e})."))?;
+            // Keep the index's own time: git trusts a file whose stat looks
+            // unchanged only when it's older than the index, so a fresh time
+            // on the copy hid same-size edits made just before it.
+            if let Ok(at) = std::fs::metadata(&real).and_then(|m| m.modified()) {
+                let _ = std::fs::File::options().write(true).open(&temp).and_then(|f| f.set_modified(at));
+            }
         }
         let env = [("GIT_INDEX_FILE", temp.clone().into_os_string())];
         let result = self.run_with(root, &["add", "-A", "--", "."], &env, None, SLOW).and_then(|_| self.run_with(root, &["write-tree"], &env, None, QUICK));

@@ -19,6 +19,7 @@ use std::{
 
 use billable_core::books::{
     download,
+    files::{at_least, file_stem, AddedLines, BankLines, DateOrder, Export, ImportChoices, ReadFiles, ASK_DATES, FILES_FROM},
     ledger::{BalanceSheet, Entries, IncomeStatement, LedgerAccount, TaxCode},
     Answer, BooksAddon, CompanySummary, Engine, EngineError, Installed, Offer, Platform, TrialBalance,
 };
@@ -53,6 +54,8 @@ pub struct Ledger {
     pub entries: Entries,
     pub income: IncomeStatement,
     pub sheet: BalanceSheet,
+    /// The bank lines still to sort. `None` when the add-on is too old for it.
+    pub bank: Option<BankLines>,
 }
 
 impl Ledger {
@@ -72,6 +75,8 @@ pub struct View {
     /// What the entries are searched for, and how many to list.
     pub search: String,
     pub limit: usize,
+    /// The account whose bank lines to show, once one is chosen.
+    pub bank_account: Option<u32>,
     /// What's happening now ("Opening the company file…"), if anything.
     pub busy: Option<&'static str>,
     /// The last thing that went wrong.
@@ -92,6 +97,17 @@ impl View {
         self.ledger = None;
         self.search.clear();
         self.limit = PAGE;
+        self.bank_account = None;
+    }
+
+    /// Whether the installed add-on opens other programs' files.
+    pub fn opens_files(&self) -> bool {
+        self.installed.as_ref().is_some_and(|i| at_least(&i.version, FILES_FROM))
+    }
+
+    /// What to read of the open file.
+    fn wanted(&self) -> Wanted {
+        Wanted { search: self.search.clone(), limit: self.limit, bank_account: self.bank_account }
     }
 
     /// The offered build, when this Billable can run it.
@@ -210,9 +226,17 @@ struct Reading {
     ledger: Option<Arc<Ledger>>,
 }
 
+/// Which entries and bank lines the screen shows.
+struct Wanted {
+    search: String,
+    limit: usize,
+    bank_account: Option<u32>,
+}
+
 impl Running {
-    fn read(&mut self, company: CompanySummary, search: &str, limit: usize) -> Result<Reading, EngineError> {
+    fn read(&mut self, company: CompanySummary, wanted: &Wanted) -> Result<Reading, EngineError> {
         let e = &mut self.engine;
+        let has_bank = at_least(&e.hello().version, FILES_FROM);
         let trial_balance = e.trial_balance(None)?;
         // An add-on that doesn't say whether a file can be worked in is from
         // before it could be, and has no more to tell.
@@ -221,9 +245,10 @@ impl Running {
             Some(_) => Some(Arc::new(Ledger {
                 accounts: e.accounts()?,
                 tax_codes: e.tax_codes()?,
-                entries: e.entries(search, limit)?,
+                entries: e.entries(&wanted.search, wanted.limit)?,
                 income: e.income_statement()?,
                 sheet: e.balance_sheet()?,
+                bank: if has_bank { Some(e.bank_lines(wanted.bank_account)?) } else { None },
             })),
         };
         Ok(Reading { number: READINGS.fetch_add(1, Ordering::Relaxed) + 1, company, trial_balance, ledger })
@@ -281,9 +306,27 @@ pub fn open_sample(fresh: bool, cx: &mut App) {
 }
 
 fn show_company(busy: &'static str, cx: &mut App, open: impl FnOnce(&mut Running, &str) -> Result<CompanySummary, EngineError> + Send + 'static) {
+    load(busy, cx, open, |result, cx| {
+        if let Err(e) = result {
+            update(cx, |v| {
+                v.close();
+                v.error = Some(e);
+            });
+        }
+    });
+}
+
+/// Opens a company with `open` and puts it on the screen, then says how it
+/// went. When it fails, the file that was open stays on the screen.
+fn load(
+    busy: &'static str,
+    cx: &mut App,
+    open: impl FnOnce(&mut Running, &str) -> Result<CompanySummary, EngineError> + Send + 'static,
+    done: impl FnOnce(Result<(), String>, &mut App) + 'static,
+) {
     let Some(addon) = addon() else { return };
     if view().busy.is_some() {
-        return;
+        return done(Err("Books is busy. Try again in a moment.".into()), cx);
     }
     update(cx, |v| {
         v.busy = Some(busy);
@@ -293,23 +336,156 @@ fn show_company(busy: &'static str, cx: &mut App, open: impl FnOnce(&mut Running
     let work = cx.background_executor().spawn(async move {
         with_engine(&addon, |running| {
             let company = open(running, &user)?;
-            running.read(company, "", PAGE)
+            running.read(company, &Wanted { search: String::new(), limit: PAGE, bank_account: None })
         })
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
         let result = work.await;
-        cx.update(|cx| match result {
-            Ok(reading) => {
-                remember_file(Some(reading.company.path.clone()), cx);
-                with(|r| r.view.close());
-                update(cx, |v| v.busy = None);
-                show(reading, cx);
+        cx.update(|cx| {
+            update(cx, |v| v.busy = None);
+            match result {
+                Ok(reading) => {
+                    remember_file(Some(reading.company.path.clone()), cx);
+                    with(|r| r.view.close());
+                    show(reading, cx);
+                    done(Ok(()), cx);
+                }
+                Err(e) => done(Err(e), cx),
             }
-            Err(e) => update(cx, |v| {
-                v.busy = None;
-                v.close();
-                v.error = Some(e);
-            }),
+        });
+    })
+    .detach();
+}
+
+// ---------- Other programs' files ----------
+
+/// How reading the chosen files went.
+pub enum ReadAnswer {
+    Found(ReadFiles),
+    /// The dates could be day first or month first: ask, and read again.
+    AskDates(String),
+}
+
+/// Reads files the person chose. Nothing is brought in yet.
+pub fn read_files(paths: Vec<PathBuf>, order: Option<DateOrder>, cx: &mut App, done: impl FnOnce(Result<ReadAnswer, String>, &mut App) + 'static) {
+    let Some(addon) = addon() else { return };
+    if view().busy.is_some() {
+        return;
+    }
+    update(cx, |v| {
+        v.busy = Some("Reading the files…");
+        v.error = None;
+    });
+    let user = audit_user();
+    let open = view().company.map(|c| PathBuf::from(c.path));
+    let work = cx.background_executor().spawn(async move {
+        with_engine(&addon, |running| {
+            // With the company open, the add-on can tell which of its
+            // accounts a statement is for.
+            if let Some(path) = open {
+                let _ = running.ensure_open(&path, &user);
+            }
+            match running.engine.read_files(&paths, order) {
+                Err(e) if e.code() == Some(ASK_DATES) => Ok(ReadAnswer::AskDates(e.to_string())),
+                other => other.map(ReadAnswer::Found),
+            }
+        })
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = work.await;
+        cx.update(|cx| {
+            update(cx, |v| v.busy = None);
+            done(result, cx);
+        });
+    })
+    .detach();
+}
+
+/// A new file for a company called `name`, in Billable's own folder.
+fn company_file(dir: &Path, name: &str) -> PathBuf {
+    let (books, stem) = (dir.join("books"), file_stem(name));
+    let mut path = books.join(format!("{stem}.tally"));
+    let mut n = 2;
+    while path.exists() {
+        path = books.join(format!("{stem} {n}.tally"));
+        n += 1;
+    }
+    path
+}
+
+fn new_company(busy: &'static str, name: &str, cx: &mut App, make: impl FnOnce(&mut Engine, &Path, &str) -> Result<CompanySummary, EngineError> + Send + 'static, done: impl FnOnce(Result<(), String>, &mut App) + 'static) {
+    let dir = store::store(cx).dir.clone();
+    let path = company_file(&dir, name);
+    let make = move |running: &mut Running, user: &str| {
+        std::fs::create_dir_all(dir.join("books")).map_err(EngineError::Start)?;
+        // Whichever file was open is opened again if this doesn't work.
+        running.open = None;
+        let company = make(&mut running.engine, &path, user)?;
+        running.open = Some(path);
+        Ok(company)
+    };
+    load(busy, cx, make, done);
+}
+
+/// Makes a new company from the books last read, and opens it.
+pub fn import_files(choices: ImportChoices, cx: &mut App, done: impl FnOnce(Result<(), String>, &mut App) + 'static) {
+    let name = choices.name.clone();
+    new_company("Bringing in the books…", &name, cx, move |e, path, user| e.import_files(path, user, &choices), done);
+}
+
+/// Makes a new, empty company and opens it.
+pub fn create_company(name: String, fiscal_month: u32, cx: &mut App, done: impl FnOnce(Result<(), String>, &mut App) + 'static) {
+    let file = name.clone();
+    new_company("Making the company…", &file, cx, move |e, path, user| e.create_company(path, user, &name, fiscal_month), done);
+}
+
+/// Adds the bank statements last read to `account`, and shows its lines.
+pub fn import_bank(account: u32, turn_around: bool, cx: &mut App, done: impl FnOnce(Result<AddedLines, String>, &mut App) + 'static) {
+    with(|r| r.view.bank_account = Some(account));
+    change(cx, move |e| e.import_bank(account, turn_around), done);
+}
+
+/// Shows the bank lines of one account.
+pub fn show_bank(account: u32, cx: &mut App) {
+    with(|r| r.view.bank_account = Some(account));
+    refresh(cx);
+}
+
+/// Asks where to save, and has the add-on make a file for the accountant.
+pub fn export(what: Export, cx: &mut App) {
+    let Some(company) = view().company else { return };
+    let home = ["HOME", "USERPROFILE"].iter().find_map(std::env::var_os).map(PathBuf::from).unwrap_or_default();
+    let docs = home.join("Documents");
+    let dir = if docs.is_dir() { docs } else { home };
+    let chosen = cx.prompt_for_new_path(&dir, Some(&what.file_name(&company.name, chrono::Local::now().date_naive())));
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let path = match chosen.await {
+            Ok(Ok(Some(path))) => path,
+            Ok(Err(e)) => {
+                cx.update(|cx| toast_error(format!("Couldn\u{2019}t export: {e}"), cx));
+                return;
+            }
+            _ => return,
+        };
+        cx.update(|cx| {
+            // The add-on only writes a file whose name says what it is.
+            let path = match path.extension().is_some_and(|e| e.eq_ignore_ascii_case(what.extension())) {
+                true => path,
+                false => {
+                    let mut named = path.into_os_string();
+                    named.push(format!(".{}", what.extension()));
+                    let named = PathBuf::from(named);
+                    if named.exists() {
+                        return toast_error("There\u{2019}s already a file with that name", cx);
+                    }
+                    named
+                }
+            };
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            ask(cx, move |e| e.export(what, &path), move |answer, cx| match answer {
+                Ok(()) => toast_success(format!("Saved {name}"), cx),
+                Err(e) => toast_error(e, cx),
+            });
         });
     })
     .detach();
@@ -359,14 +535,14 @@ pub fn change<T: Send + 'static>(
 ) {
     let (Some(addon), Some(company)) = (addon(), view().company) else { return };
     let user = audit_user();
-    let (search, limit) = with(|r| (r.view.search.clone(), r.view.limit));
+    let wanted = view().wanted();
     let work = cx.background_executor().spawn(async move {
         with_engine(&addon, |running| {
             let path = PathBuf::from(&company.path);
             running.ensure_open(&path, &user)?;
             let made = change(&mut running.engine)?;
             // The change is made, whatever happens to this reading.
-            Ok((made, running.read(company, &search, limit).map_err(|e| e.to_string())))
+            Ok((made, running.read(company, &wanted).map_err(|e| e.to_string())))
         })
     });
     cx.spawn(async move |cx: &mut AsyncApp| {

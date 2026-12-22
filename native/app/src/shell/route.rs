@@ -30,6 +30,10 @@ pub enum BooksView {
     Entries,
     Accounts,
     Reports,
+    /// The bank lines to sort.
+    Bank,
+    /// The entries, with the file picker open.
+    Import,
     /// The entries, with a form open over them.
     MoneyIn,
     MoneyOut,
@@ -37,10 +41,12 @@ pub enum BooksView {
 }
 
 impl BooksView {
-    const PATHS: [(BooksView, &'static str); 6] = [
+    const PATHS: [(BooksView, &'static str); 8] = [
         (BooksView::Entries, "/books"),
         (BooksView::Accounts, "/books/accounts"),
         (BooksView::Reports, "/books/reports"),
+        (BooksView::Bank, "/books/bank"),
+        (BooksView::Import, "/books/import"),
         (BooksView::MoneyIn, "/books/money-in"),
         (BooksView::MoneyOut, "/books/money-out"),
         (BooksView::Journal, "/books/journal"),
@@ -182,6 +188,8 @@ mod tests {
             "/tax-overview",
             "/books",
             "/books/accounts",
+            "/books/bank",
+            "/books/import",
             "/books/money-out",
         ] {
             assert_eq!(Route::parse(p).path(), p);

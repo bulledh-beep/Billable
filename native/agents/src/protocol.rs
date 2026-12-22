@@ -136,7 +136,7 @@ impl std::error::Error for ProtoError {}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Agent {
-    /// "claude" | "codex" ("feedhq" belongs to the Cloud engine).
+    /// "claude" | "codex" | "antigravity" ("feedhq" belongs to the Cloud engine).
     pub id: String,
     pub name: String,
     pub installed: bool,

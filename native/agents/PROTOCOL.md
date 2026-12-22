@@ -5,7 +5,7 @@ engines behind it:
 
 | Engine | Where it runs | Agents it offers | Transport |
 | --- | --- | --- | --- |
-| **Mac** | Billable (Rust, `native/agents` crate) on Todd's Mac | Claude Code, Codex, on his own subscriptions | WebKit bridge, only inside Billable's window |
+| **Mac** | Billable (Rust, `native/agents` crate) on Todd's Mac | Claude Code, Codex, Antigravity, on his own subscriptions | WebKit bridge, only inside Billable's window |
 | **Remote Mac** | the same Billable engine, reached from the website or phone | the same | FeedHQ relay (`/api/agents/remote/*`) |
 | **Cloud** | FeedHQ's server (`/api/ai/*`, Anthropic API credits) | FeedHQ assistant: Haiku, Sonnet, Opus, Fable | HTTP + stream |
 
@@ -49,7 +49,7 @@ Engine → screen, an **event** (any time, not tied to a request):
 
 ```ts
 {
-  id: "claude" | "codex" | "feedhq";   // feedhq = the Cloud engine's assistant
+  id: "claude" | "codex" | "antigravity" | "feedhq";   // feedhq = the Cloud engine's assistant
   name: string;                        // "Claude Code", "Codex", "FeedHQ"
   installed: boolean;
   signedIn: boolean;
@@ -614,3 +614,16 @@ Its only agent is `feedhq`, and its models are the assistant routes.
   `https://<feedhq>/api/mcp` with `Authorization: Bearer fhq_at_…`. Agents
   never see a FeedHQ token, and the user's own Claude Code and Codex settings
   are never edited.
+
+## Antigravity (Mac engine)
+
+`antigravity` is Google's Antigravity CLI, run as `agy acp` (Agent Client
+Protocol v1 over stdio, one process per chat; `native/agents/src/antigravity.rs`).
+Google's terms (section 6, 2026-12-01) allow the unmodified harness behind
+another app's interface over ACP, and forbid taking its credentials elsewhere,
+using it as a raw model proxy, or sharing one person's plan. So Billable runs
+the person's own `agy` as they signed it in, and only their own chats use it:
+texting jobs, bots, coordinators and helper agents stay on Claude Code or Codex.
+Its models and thinking levels are what the person's plan offers (the first
+chat reports them); the picked model and level are set with
+`session/set_config_option`. Messages sent while it works start the next turn.

@@ -95,6 +95,7 @@ fn start(dir: &Path, origin: &str, secrets: Arc<dyn SecretStore>) -> (Engine, Re
     let mut cfg = EngineConfig::new(dir.join("agents.db"), dir.join("work"), origin, secrets);
     cfg.claude_bin = Some(fake_path(&dir, "claude"));
     cfg.codex_bin = Some(fake_path(&dir, "codex"));
+    cfg.antigravity_bin = Some(fake_path(&dir, "agy"));
     cfg.login_shell = false;
     cfg.device_name = Some("Test Mac".into());
     Engine::new(cfg).unwrap()
@@ -188,8 +189,10 @@ fn chats_end_to_end_with_fake_agents() {
     assert_eq!(hello["device"], "Test Mac");
     assert_eq!(hello["feedhq"]["connected"], false);
     let agents = hello["agents"].as_array().unwrap();
-    assert_eq!(agents.iter().map(|a| a["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["claude", "codex"]);
-    assert!(agents.iter().all(|a| a["installed"] == true && a["signedIn"] == true), "{agents:?}");
+    assert_eq!(agents.iter().map(|a| a["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["claude", "codex", "antigravity"]);
+    assert!(agents[..2].iter().all(|a| a["installed"] == true && a["signedIn"] == true), "{agents:?}");
+    // Not installed in this test (see antigravity_chats).
+    assert_eq!(agents[2]["installed"], false);
     assert_eq!(agents[0]["version"], "2.1.332");
 
     // Bad requests
@@ -496,6 +499,82 @@ fn setup(name: &str) -> Option<Harness> {
     let mut h = Harness::new(dir, &origin, Arc::new(MemorySecrets::default()));
     h.ok("hello", json!({}));
     Some(h)
+}
+
+#[test]
+fn antigravity_chats() {
+    let Some(mut h) = setup("agy") else { return };
+    // Installed after hello: looked for again.
+    install_fake(&h.dir, "agy");
+    let agents = h.ok("agents.refresh", json!({}))["agents"].as_array().unwrap().clone();
+    let agy = agents.iter().find(|a| a["id"] == "antigravity").unwrap().clone();
+    assert_eq!((agy["installed"].clone(), agy["signedIn"].clone(), agy["version"].clone()), (json!(true), json!(true), json!("1.4.2")));
+
+    // Coordinators stay on Claude Code or Codex.
+    let r = h.call("thread.create", json!({"agent": "antigravity", "model": "gemini-helium", "role": "orchestrator"}));
+    assert_eq!(r["error"]["code"], "bad_request");
+
+    let tid = id_of(&h.ok("thread.create", json!({"agent": "antigravity", "model": "gemini-helium", "effort": "high"})));
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": tid, "text": "Say hi"}));
+    let done = h.finished(mark, &tid);
+    assert_eq!(done["status"], "done", "{done}");
+    let items = h.items(&tid);
+    let said: Vec<(String, String)> = items.iter().map(|i| (i["kind"].as_str().unwrap().to_string(), i["text"].as_str().unwrap_or("").to_string())).collect();
+    assert!(said.contains(&("reasoning".into(), "Thinking it over".into())), "{said:?}");
+    assert!(said.contains(&("assistant".into(), "Hello from Antigravity".into())), "{said:?}");
+    // The models the session offered replace the built-in list.
+    h.wait_event(mark, |e| e["type"] == "agents.changed" && e["agents"].as_array().unwrap().iter().any(|a| a["id"] == "antigravity" && a["models"][1]["id"] == "gemini-helium"));
+
+    let log = h.log("agy");
+    let methods: Vec<&str> = log.iter().filter_map(|l| l["value"]["method"].as_str()).collect();
+    assert_eq!(&methods[..2], &["initialize", "session/new"]);
+    let init = log.iter().find(|l| l["value"]["method"] == "initialize").unwrap();
+    assert_eq!(init["value"]["params"]["clientInfo"]["name"], "billable");
+    // The picked model and level are set; the chat's notes lead the first message.
+    assert!(log.iter().any(|l| l["value"]["params"]["configId"] == "model" && l["value"]["params"]["value"] == "gemini-helium"));
+    assert!(log.iter().any(|l| l["value"]["params"]["configId"] == "thought_level" && l["value"]["params"]["value"] == "high"));
+    let first = log.iter().find(|l| l["value"]["method"] == "session/prompt").unwrap();
+    let text = first["value"]["params"]["prompt"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("<context>") && text.ends_with("Say hi"), "{text}");
+
+    // A tool asks first; the answer goes back as the option of that kind.
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": tid, "text": "Use a tool"}));
+    let asked = h.wait_event(mark, |e| e["type"] == "approval.requested")["approval"].clone();
+    h.ok("approval.answer", json!({"threadId": tid, "approvalId": asked["id"], "decision": "allow"}));
+    assert_eq!(h.finished(mark, &tid)["status"], "done");
+    assert!(h.log("agy").iter().any(|l| l["value"]["id"] == 900 && l["value"]["result"]["outcome"]["optionId"] == "yes"));
+    let tool = h.items(&tid).into_iter().find(|i| i["kind"] == "tool").unwrap();
+    assert_eq!(tool["tool"]["status"], "done", "{tool}");
+    // Same process, same session; later messages carry no notes.
+    let log = h.log("agy");
+    assert_eq!(log.iter().filter(|l| l["kind"] == "launch").count(), 1);
+    let prompts: Vec<&Value> = log.iter().filter(|l| l["value"]["method"] == "session/prompt").collect();
+    assert_eq!(prompts[1]["value"]["params"]["sessionId"], "agy-s1");
+    assert_eq!(prompts[1]["value"]["params"]["prompt"][0]["text"], "Use a tool");
+
+    // Stop: session/cancel, the turn ends stopped.
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": tid, "text": "Something slow"}));
+    h.wait_event(mark, |e| e["type"] == "item.delta");
+    h.ok("turn.stop", json!({"threadId": tid}));
+    assert_eq!(h.finished(mark, &tid)["status"], "stopped");
+    assert!(h.log("agy").iter().any(|l| l["value"]["method"] == "session/cancel" && l["value"]["params"]["sessionId"] == "agy-s1"));
+
+    // A new model: a new process loads the same session (its replay isn't shown).
+    let before = h.items(&tid).len();
+    let mark = h.events.len();
+    h.ok("turn.send", json!({"threadId": tid, "text": "Again", "agent": "antigravity", "model": "gemini-4-neon"}));
+    assert_eq!(h.finished(mark, &tid)["status"], "done");
+    let log = h.log("agy");
+    assert_eq!(log.iter().filter(|l| l["kind"] == "launch").count(), 2);
+    let load = log.iter().find(|l| l["value"]["method"] == "session/load").unwrap();
+    assert_eq!(load["value"]["params"]["sessionId"], "agy-s1");
+    assert_eq!(load["value"]["params"]["mcpServers"], json!([]));
+    let items = h.items(&tid);
+    assert!(!items.iter().any(|i| i["text"] == "old reply"));
+    assert!(items.len() > before);
 }
 
 fn id_of(v: &Value) -> String {

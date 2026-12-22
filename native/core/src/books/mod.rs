@@ -11,6 +11,7 @@
 //! - [`addon`]: installing, checking and removing the add-on program.
 //! - [`download`]: getting it from FeedHQ for the Install button.
 //! - [`engine`]: running it and asking it things (protocol 1).
+//! - [`files`]: opening QuickBooks, Xero, Sage, spreadsheet and bank files, and exports.
 //! - [`ledger`]: the entries, accounts and reports it answers with, and posting.
 //!
 //! Nothing from a Billable profile goes to the add-on, and data sync between
@@ -19,6 +20,7 @@
 pub mod addon;
 pub mod download;
 pub mod engine;
+pub mod files;
 pub mod ledger;
 
 pub use addon::{AddonError, BooksAddon, Installed};
