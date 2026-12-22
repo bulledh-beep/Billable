@@ -59,7 +59,7 @@ jobs:
         with:
           workspaces: native
           key: ${{ matrix.target }}-${{ env.PROFILE }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true # TEMPORARY: warms this pull request's own cache to time it
 
       - name: Build the ${{ matrix.arch }} binary (${{ env.PROFILE }} profile)
         run: |
@@ -92,7 +92,7 @@ jobs:
         with:
           workspaces: native
           key: tests
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true # TEMPORARY: warms this pull request's own cache to time it
 
       - name: Unit tests (Apple Silicon)
         run: cargo test --workspace
@@ -213,7 +213,7 @@ jobs:
         with:
           workspaces: native
           key: intel
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true # TEMPORARY: warms this pull request's own cache to time it
 
       - name: Unit tests (Intel)
         run: cargo test --workspace
@@ -242,7 +242,7 @@ jobs:
         with:
           workspaces: native
           key: intel-screens
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true # TEMPORARY: warms this pull request's own cache to time it
 
       # Drawing the screens doesn't need the shipping build's fat LTO, so this
       # always uses the ci profile and stays cached.
@@ -324,7 +324,7 @@ jobs:
         with:
           workspaces: native
           key: windows-tests
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true # TEMPORARY: warms this pull request's own cache to time it
 
       # The date tests were checked against Node in America/Edmonton and set
       # TZ for it, which only Unix honours; Windows takes the zone from the
@@ -358,7 +358,7 @@ jobs:
         with:
           workspaces: native
           key: windows-app-${{ env.PROFILE }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true # TEMPORARY: warms this pull request's own cache to time it
 
       - name: Build billable.exe (${{ env.PROFILE }} profile)
         run: |
@@ -531,7 +531,7 @@ jobs:
         with:
           workspaces: native
           key: windows-screens
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true # TEMPORARY: warms this pull request's own cache to time it
 
       # Drawing the screens doesn't need the shipping build, so this uses
       # the ci profile. A look at how Windows draws Billable (fonts, sizes).
