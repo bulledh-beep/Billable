@@ -50,6 +50,14 @@ pub fn trail(usual: Pixels, window: &Window) -> Pixels {
     }
 }
 
+/// How much of a running timer fits beside the buttons in a narrow window:
+/// (the project's name, the money so far). Always both on the Mac.
+pub fn timer_room(window: &Window) -> (bool, bool) {
+    let width = window.viewport_size().width;
+    let room = |min: f32| !shown(window) || width >= px(min);
+    (room(1080.), room(1200.))
+}
+
 /// Where a panel along the window's right edge starts: under the bar when
 /// the buttons are there, so its own close button isn't beneath them.
 pub fn panel_top(window: &Window) -> Pixels {

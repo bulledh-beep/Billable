@@ -31,7 +31,12 @@ pub fn render(header: Header, timer: gpui::Entity<TimerControl>, window: &mut Wi
         );
     }
     // h1: 20/24 bold, tracking -0.015em
-    let mut titles = div().min_w_0().child(crate::style::text_tracked(header.title.clone(), 20.0, 700, t.fg, -0.015).line_height(px(24.)));
+    let mut title = crate::style::text_tracked(header.title.clone(), 20.0, 700, t.fg, -0.015).line_height(px(24.));
+    if caption::OURS {
+        // The window buttons leave less room here: a long title is cut short.
+        title = title.truncate();
+    }
+    let mut titles = div().min_w_0().child(title);
     if let Some(s) = subtitle {
         titles = titles.child(text(s, 12.0, 600, t.fg3).line_height(px(18.)).truncate());
     }
