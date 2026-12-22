@@ -37,7 +37,7 @@ fn main() -> Result<(), String> {
     let boxes = picture::password_boxes(Duration::from_secs(6))?;
     println!("{} password box(es) in {:?}: {boxes:?}", boxes.len(), started.elapsed());
     let r = computer::chrome_window().ok_or("no window")?;
-    std::fs::write(Path::new(out).join("plain.jpg"), computer::capture_region(r, takeover::LONG_SIDE, 85)?).map_err(|e| e.to_string())?;
+    std::fs::write(Path::new(out).join("plain-page.jpg"), computer::capture_region(r, takeover::LONG_SIDE, 85)?).map_err(|e| e.to_string())?;
     std::fs::write(Path::new(out).join("painted.jpg"), picture::take(host)?).map_err(|e| e.to_string())?;
     if boxes.len() != 2 {
         return Err(format!("expected the page's 2 password boxes, found {}", boxes.len()));
