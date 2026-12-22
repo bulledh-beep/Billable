@@ -5,14 +5,16 @@ name: macOS and Windows build
 # for Windows (x64), packs its installer, installs it on a Windows runner and
 # launches it. A release carries both: the DMG and the Windows installer.
 #
-# Everything that can run at once does: the two slices build on separate Macs
-# while the unit tests and the Intel screen check run alongside, then one job
-# joins the slices into the app. On Windows and Intel, the tests, the app and
-# the screens each get their own machine. Rust's compiled libraries are cached,
-# so only Billable's own crates rebuild; only main saves them, as GitHub keeps
-# 10 GB and copies from every pull request pushed the useful ones out. Pull
-# requests and pushes use the "ci" profile (no fat LTO); tags and Run workflow
-# build exactly what ships ("release").
+# GitHub runs only a few Macs at once for the whole account, so pull requests
+# and pushes use few Mac jobs: one builds both slices and joins them into the
+# app, beside the unit tests and the Intel Mac's checks. A release's slices are
+# slow (fat LTO), so there each builds on its own Mac first. On Windows the
+# tests, the app and the screens each get their own machine.
+#
+# Rust's compiled libraries are cached, so only Billable's own crates rebuild;
+# only main saves them, as GitHub keeps 10 GB and copies from every pull request
+# pushed the useful ones out. Pull requests and pushes use the "ci" profile (no
+# fat LTO); tags and Run workflow build exactly what ships ("release").
 on:
   push:
     branches: [main]
@@ -37,6 +39,8 @@ env:
 jobs:
   slice:
     name: Build ${{ matrix.arch }} slice
+    # Releases only: otherwise the universal job builds both itself.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 60
     strategy:
@@ -100,15 +104,38 @@ jobs:
   universal:
     name: Universal app (Apple Silicon)
     needs: slice
+    # The slices are skipped unless this is a release.
+    if: ${{ !cancelled() && (needs.slice.result == 'success' || needs.slice.result == 'skipped') }}
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: native
     steps:
       - uses: actions/checkout@v7
 
+      - name: Rust toolchain
+        if: needs.slice.result == 'skipped'
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        if: needs.slice.result == 'skipped'
+        with:
+          workspaces: native
+          key: universal-${{ env.PROFILE }}
+          save-if: true # TEMPORARY: warms this pull request's own cache to time it
+
+      - name: Build both slices (${{ env.PROFILE }} profile)
+        if: needs.slice.result == 'skipped'
+        run: |
+          for T in aarch64-apple-darwin x86_64-apple-darwin; do
+            BIN="$(scripts/build-slice.sh "$T" "$PROFILE")"
+            mkdir -p "$RUNNER_TEMP/slices/$T"
+            cp "$BIN" "$RUNNER_TEMP/slices/$T/billable"
+          done
+
       - uses: actions/download-artifact@v8
+        if: needs.slice.result == 'success'
         with:
           pattern: slice-*
           merge-multiple: true
@@ -190,7 +217,7 @@ jobs:
         run: scripts/voice-check.sh release/Billable.app
 
   intel:
-    name: Intel Mac (tests)
+    name: Intel Mac (tests and screens)
     runs-on: macos-15-intel
     timeout-minutes: 90
     defaults:
@@ -212,37 +239,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: native
-          key: intel
+          key: intel-mac
           save-if: true # TEMPORARY: warms this pull request's own cache to time it
 
       - name: Unit tests (Intel)
         run: cargo test --workspace
-
-  intel-screens:
-    name: Intel Mac (screens)
-    runs-on: macos-15-intel
-    timeout-minutes: 90
-    defaults:
-      run:
-        working-directory: native
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Confirm this is an Intel Mac
-        run: |
-          echo "machine: $(uname -m), macOS $(sw_vers -productVersion)"
-          sysctl -n machdep.cpu.brand_string
-          test "$(uname -m)" = x86_64
-          test "$(sysctl -in hw.optional.arm64 || echo 0)" != 1
-
-      - name: Rust toolchain
-        run: rustup show
-
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          workspaces: native
-          key: intel-screens
-          save-if: true # TEMPORARY: warms this pull request's own cache to time it
 
       # Drawing the screens doesn't need the shipping build's fat LTO, so this
       # always uses the ci profile and stays cached.
@@ -268,6 +269,7 @@ jobs:
   intel-install:
     name: Intel Mac (install the DMG)
     needs: universal
+    if: ${{ !cancelled() && needs.universal.result == 'success' }}
     runs-on: macos-15-intel
     timeout-minutes: 20
     defaults:
