@@ -27,13 +27,13 @@ use objc2_foundation::{
 use objc2_web_kit::WKHTTPCookieStore;
 
 use gpui::{
-    div, img, prelude::*, px, App, Context, IntoElement, MouseButton, ParentElement, Render, Styled, Window,
+    div, img, prelude::*, px, App, Context, IntoElement, ParentElement, Render, Styled, Window,
 };
 use wry::{dpi::{LogicalPosition, LogicalSize}, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 #[cfg(target_os = "macos")]
 use wry::{WebViewBuilderExtDarwin, WebViewExtMacOS};
 
-use super::{app::{glide, navigate}, route::Route, timer_control::TimerControl};
+use super::{app::{glide, navigate}, caption, route::Route, timer_control::TimerControl};
 use crate::{
     art::{Art, Gallery},
     components::{Button, Mascot, Mood, Motion},
@@ -318,8 +318,8 @@ impl ContentHq {
     pub fn ensure_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let size = window.viewport_size();
         let bounds = Rect {
-            position: LogicalPosition::new(0.0, 48.0).into(),
-            size: LogicalSize::new(f32::from(size.width) as f64, (f32::from(size.height) - 48.0).max(0.0) as f64).into(),
+            position: LogicalPosition::new(0.0, caption::SUITE_BAR as f64).into(),
+            size: LogicalSize::new(f32::from(size.width) as f64, (f32::from(size.height) - caption::SUITE_BAR).max(0.0) as f64).into(),
         };
         #[cfg(windows)]
         {
@@ -574,7 +574,7 @@ fn suite_switch(cx: &mut App) -> impl IntoElement {
     } else {
         vec![shadow(0.0, 1.0, 2.0, 0.0, rgba4(20, 20, 40, 0.14)), shadow(0.0, 3.0, 10.0, -4.0, rgba4(20, 20, 40, 0.2))]
     };
-    div()
+    caption::controls(div())
         .flex()
         .items_center()
         .p(px(3.))
@@ -614,22 +614,20 @@ impl Render for ContentHq {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_view(window, cx);
         let t = theme(cx);
-        let bar = div()
-            .id("suite-bar")
-            .h(px(48.))
+        let bar = caption::drags(div().id("suite-bar"))
+            .h(px(caption::SUITE_BAR))
             .flex_none()
             .flex()
             .items_center()
             .gap(r(1.))
-            .pl(px(78.))
-            .pr(r(3.))
+            .pl(px(caption::LEAD))
+            .pr(caption::trail(r(3.), window))
             .border_b_1()
             .border_color(t.line)
             .bg(t.sidebar)
-            .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
             .child(suite_switch(cx))
             .child(
-                div()
+                caption::controls(div())
                     .flex()
                     .items_center()
                     .gap(r(0.5))
@@ -646,7 +644,7 @@ impl Render for ContentHq {
                     })),
             )
             .child(div().flex_1())
-            .child(self.timer.clone());
+            .child(caption::timer(self.timer.clone()));
         // Under the native view: what shows while it loads, or why it can't.
         // While the apps glide, the ground shows around the moving page
         // instead; once a page has loaded the view covers this for good, so

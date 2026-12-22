@@ -1,6 +1,7 @@
 //! The window: sidebar, toolbar, navigation and the timer.
 
 pub mod app;
+pub mod caption;
 pub mod content_hq;
 pub mod profile_switcher;
 pub mod route;
