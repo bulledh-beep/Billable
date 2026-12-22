@@ -10,7 +10,7 @@ use gpui::{
 
 use super::{
     app::navigate,
-    route::{Route, Section},
+    route::{BooksView, Route, Section},
 };
 use crate::{
     art::{Art, Gallery, Icon},
@@ -52,7 +52,7 @@ fn company_items() -> Vec<NavItem> {
     if !crate::services::books::installed() {
         return vec![];
     }
-    vec![NavItem { section: Section::Books, route: Route::Books, icon: Icon::Books, label: "Books" }]
+    vec![NavItem { section: Section::Books, route: Route::Books(BooksView::Entries), icon: Icon::Books, label: "Books" }]
 }
 
 const ROW: f32 = 38.0;
