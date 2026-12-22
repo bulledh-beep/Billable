@@ -318,7 +318,15 @@ pub struct Mapper {
     pending: Arc<Mutex<HashMap<String, PendingTool>>>,
     /// This Mac's own Chrome is the one in use (or there's no telling).
     chrome_settled: Arc<std::sync::atomic::AtomicBool>,
+    /// How many times Claude Code has listed its browsers.
+    chrome_asks: u32,
 }
+
+/// Asks (one every 2 s) that wait for FeedHQ's own Chrome profile to connect
+/// before this Mac's other one will do.
+const OWN_CHROME_ASKS: u32 = 20;
+/// An open profile has connected by this ask; after it, Billable opens it.
+const OPEN_OWN_AT: u32 = 4;
 
 fn key(msg: &str, thinking: bool, n: usize) -> String {
     format!("{msg}:{}{n}", if thinking { "r" } else { "t" })
@@ -455,16 +463,26 @@ impl Mapper {
             // chat drives this Mac and never another computer's Chrome.
             "control_response" if v.pointer("/response/request_id").and_then(Value::as_str) == Some(crate::chrome_pick::LIST_REQUEST) => {
                 let (ids, current) = v.pointer("/response/response").map(crate::chrome_pick::browsers).unwrap_or_default();
+                self.chrome_asks += 1;
+                let own = crate::chrome_pick::own_ids(&ids);
+                let patient = self.chrome_asks < OWN_CHROME_ASKS;
+                // FeedHQ's own profile is here but closed: open it, once.
+                if self.chrome_asks == OPEN_OWN_AT && own.as_ref().is_some_and(Vec::is_empty) {
+                    std::thread::spawn(|| crate::own_chrome::open(None));
+                }
                 if !ids.is_empty() {
-                    let local = crate::chrome_pick::local_ids(&ids);
-                    if current.as_ref().is_some_and(|c| local.contains(c)) {
-                        self.chrome_settled.store(true, std::sync::atomic::Ordering::Relaxed);
-                    } else if !local.is_empty() {
-                        replies.extend(crate::chrome_pick::pick_lines(&ids, &local));
-                        self.chrome_settled.store(true, std::sync::atomic::Ordering::Relaxed);
-                    } else {
+                    use crate::chrome_pick::{choose, select_line, Pick};
+                    let pick = choose(&ids, current.as_deref(), own.as_deref(), &crate::chrome_pick::local_ids(&ids), patient);
+                    if own.is_some_and(|o| o.is_empty()) && pick != Pick::Wait {
+                        eprintln!("[agents] FeedHQ's Chrome profile didn't connect; using this Mac's other one");
+                    }
+                    match &pick {
+                        Pick::Use(id) => replies.push(select_line(id)),
                         // Asked once: this Mac's Chrome isn't signed in to Claude in Chrome.
-                        eprintln!("[agents] none of the {} Chrome browsers connected is this Mac's", ids.len());
+                        Pick::None => eprintln!("[agents] none of the {} Chrome browsers connected is this Mac's", ids.len()),
+                        Pick::Right | Pick::Wait => {}
+                    }
+                    if pick != Pick::Wait {
                         self.chrome_settled.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }

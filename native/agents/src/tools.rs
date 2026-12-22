@@ -101,6 +101,8 @@ fn orchestrator_title(tool: &str, input: &Value) -> (String, Option<String>) {
         "list_agents" => ("Checked on agents".into(), None),
         "stop_agents" => ("Stopped agents".into(), None),
         "ask_person" => ("Asked you".into(), s(input, "question").map(|t| one_line(t, 200))),
+        "send_browser_picture" => ("Sent a picture".into(), s(input, "caption").map(|c| one_line(c, 200))),
+        "site_notes" => (if s(input, "add").is_some() { "Noted how a site works" } else { "Read notes on a site" }.into(), s(input, "site").map(|t| one_line(t, 80))),
         "computer_screenshot" => ("Looked at the screen".into(), None),
         "computer_click" => {
             let double = input.get("count").and_then(Value::as_u64).unwrap_or(1) > 1;

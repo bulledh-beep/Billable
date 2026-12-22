@@ -90,6 +90,22 @@ jobs:
       - name: Unit tests (Apple Silicon)
         run: cargo test --workspace
 
+      # FeedHQ's own Chrome profile and pictures with password boxes painted
+      # over need a real Chrome. A build Mac may not allow Accessibility or
+      # hold still for it, so this never fails the build: read its log.
+      - name: Try the browser pictures in Chrome
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: scripts/browser-check.sh "$RUNNER_TEMP/browser"
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'pull_request'
+        with:
+          name: Browser-pictures
+          path: ${{ runner.temp }}/browser
+          if-no-files-found: ignore
+          retention-days: 7
+
   universal:
     name: Universal app (Apple Silicon)
     needs: slice

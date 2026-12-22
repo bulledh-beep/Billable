@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::own_chrome;
+
 /// Claude in Chrome's extension id in the Chrome Web Store.
 pub const EXTENSION_ID: &str = "fcoeoabgfenejglbffodgkkbkcdhcgfn";
 /// Request ids Billable gives its own Chrome control requests.
@@ -38,13 +40,43 @@ fn valid(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// What to send Claude Code once it has listed the browsers: pick this
-/// Mac's. Nothing when none of them is this Mac's.
-pub fn pick_lines(ids: &[String], local: &[String]) -> Vec<String> {
-    let Some(mine) = ids.iter().find(|id| local.contains(id)) else {
-        return Vec::new();
+/// Tells Claude Code to use this browser.
+pub fn select_line(id: &str) -> String {
+    json!({"type":"control_request","request_id":SELECT_REQUEST,"request":{"subtype":"select_chrome_browser","device_id":id}}).to_string()
+}
+
+/// What to do about the browsers listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// The right one is in use already.
+    Right,
+    Use(String),
+    /// FeedHQ's own profile is on this Mac but not connected yet.
+    Wait,
+    /// None is this Mac's.
+    None,
+}
+
+/// Which browser a chat should drive: FeedHQ's own profile when this Mac has
+/// one (`own`), else any on this Mac. `patient`: its profile may still be
+/// opening, so wait for it rather than take the person's own. Never another
+/// Mac's.
+pub fn choose(ids: &[String], current: Option<&str>, own: Option<&[String]>, local: &[String], patient: bool) -> Pick {
+    let from = |mine: &[String]| {
+        if current.is_some_and(|c| mine.iter().any(|m| m == c)) {
+            return Some(Pick::Right);
+        }
+        ids.iter().find(|id| mine.contains(id)).cloned().map(Pick::Use)
     };
-    vec![json!({"type":"control_request","request_id":SELECT_REQUEST,"request":{"subtype":"select_chrome_browser","device_id":mine}}).to_string()]
+    if let Some(own) = own {
+        if let Some(p) = from(own) {
+            return p;
+        }
+        if patient {
+            return Pick::Wait;
+        }
+    }
+    from(local).unwrap_or(Pick::None)
 }
 
 /// The answer to Billable's pick, which needs nothing more.
@@ -60,7 +92,7 @@ pub fn local_ids(ids: &[String]) -> Vec<String> {
     }
 }
 
-fn chrome_dir() -> Option<PathBuf> {
+pub(crate) fn chrome_dir() -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -80,6 +112,22 @@ pub fn found_in(chrome: &Path, ids: &[String]) -> Vec<String> {
             extension_files(&p.path(), 0, false, &mut files);
         }
     }
+    kept_in(&files, ids)
+}
+
+/// Of `ids`, the ones in FeedHQ's own profile (own_chrome.rs), or None when
+/// this Mac has none set up.
+pub fn own_ids(ids: &[String]) -> Option<Vec<String>> {
+    let dir = chrome_dir()?;
+    if own_chrome::state_in(&dir) != own_chrome::State::Ready {
+        return None;
+    }
+    let mut files = Vec::new();
+    extension_files(&dir.join(own_chrome::PROFILE), 0, false, &mut files);
+    Some(kept_in(&files, ids))
+}
+
+fn kept_in(files: &[PathBuf], ids: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for f in files {
         let Ok(bytes) = std::fs::read(&f) else {
@@ -156,10 +204,24 @@ mod tests {
         let (ids, current) = browsers(&json!({"browsers":[{"device_id":"mbp-1","name":"Chrome","current":true},{"device_id":"mini-2","name":"Chrome"},{"device_id":"bad id!"}]}));
         assert_eq!(ids, vec!["mbp-1".to_string(), "mini-2".to_string()]);
         assert_eq!(current.as_deref(), Some("mbp-1"));
-        let lines = pick_lines(&ids, &["mini-2".to_string()]);
-        assert_eq!(lines.len(), 1);
-        let select: Value = serde_json::from_str(&lines[0]).unwrap();
+        let mini = ["mini-2".to_string()];
+        assert_eq!(choose(&ids, current.as_deref(), None, &mini, true), Pick::Use("mini-2".into()));
+        assert_eq!(choose(&ids, Some("mini-2"), None, &mini, true), Pick::Right);
+        assert_eq!(choose(&ids, current.as_deref(), None, &[], true), Pick::None);
+        let select: Value = serde_json::from_str(&select_line("mini-2")).unwrap();
         assert_eq!(select["request"], json!({"subtype":"select_chrome_browser","device_id":"mini-2"}));
-        assert!(pick_lines(&ids, &[]).is_empty());
+    }
+
+    #[test]
+    fn prefers_feedhqs_own_profile_and_waits_for_it() {
+        let ids: Vec<String> = ["laptop", "mine", "feedhq"].iter().map(|s| s.to_string()).collect();
+        let (own, local) = (["feedhq".to_string()], ["mine".to_string(), "feedhq".to_string()]);
+        assert_eq!(choose(&ids, Some("mine"), Some(&own), &local, true), Pick::Use("feedhq".into()));
+        assert_eq!(choose(&ids, Some("feedhq"), Some(&own), &local, true), Pick::Right);
+        // Set up, but its window isn't open yet.
+        assert_eq!(choose(&ids[..2], Some("mine"), Some(&[]), &local[..1], true), Pick::Wait);
+        // It never came: this Mac's other profile, not the laptop.
+        assert_eq!(choose(&ids[..2], Some("laptop"), Some(&[]), &local[..1], false), Pick::Use("mine".into()));
+        assert_eq!(choose(&ids[..1], Some("laptop"), Some(&[]), &[], false), Pick::None);
     }
 }

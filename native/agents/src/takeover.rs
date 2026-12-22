@@ -34,7 +34,7 @@ use crate::computer::{self, Region};
 
 pub const TOOL: &str = "hand_browser_to_person";
 /// Pictures are at most this many pixels on their long side.
-pub(crate) const LONG_SIDE: u32 = 1400;
+pub const LONG_SIDE: u32 = 1400;
 pub(crate) const QUALITY: u32 = 60;
 /// How long Billable keeps trying to reach FeedHQ before giving up.
 const OFFLINE_LIMIT: Duration = Duration::from_secs(120);
