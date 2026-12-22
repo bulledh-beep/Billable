@@ -6,6 +6,8 @@
 //! in: test companies for now. Nothing posted is ever edited or deleted. A
 //! correction reverses the entry and posts a new one, and says why.
 
+mod bank;
+mod files;
 mod forms;
 mod tables;
 
@@ -13,6 +15,7 @@ use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use billable_core::books::{
     cents_text,
+    files::{at_least, DateOrder, Export, FoundBank, ReadFiles},
     ledger::{Activity, Direction, Entry},
     CompanySummary,
 };
@@ -28,7 +31,7 @@ use crate::{
         badge, fields::search_field, menu_list, metric_strip, popover, segmented, toast_success, Align, Button, EmptyState, MenuItem, Metric, Modal, ModalSize, Segment,
     },
     icons::Lucide,
-    services::books::{self, Ledger, View},
+    services::books::{self, Ledger, ReadAnswer, View},
     shell::{
         app::{navigate, Header, Page},
         route::{BooksView, Route},
@@ -36,6 +39,8 @@ use crate::{
     style::{card, figures, r, text},
     theme::{theme, Theme, Tone},
 };
+use bank::Sorting;
+use files::{CompanyModal, Found, ImportModal, StatementModal};
 use forms::{AccountModal, Correction, FormEvent, JournalModal, MoneyModal, ReverseModal};
 use tables::day;
 
@@ -43,6 +48,7 @@ use tables::day;
 enum Tab {
     Entries,
     Accounts,
+    Bank,
     Reports,
 }
 
@@ -59,8 +65,11 @@ enum Over {
     Entry(i64, Option<Box<Entry>>),
     Account(SharedString, u32, Option<Activity>),
     Form(gpui::AnyView, #[allow(dead_code)] Subscription),
+    /// Which way round the dates in these files are, and what the add-on said.
+    Dates(Vec<PathBuf>, SharedString),
+    /// Why the files couldn't be read, and what to choose instead.
+    Unread(SharedString),
 }
-
 
 pub struct BooksPage {
     tab: Tab,
@@ -72,6 +81,11 @@ pub struct BooksPage {
     over: Option<Over>,
     /// A form to open once the company file has been read.
     wanted: Option<BooksView>,
+    /// What the chosen files turned out to be, to ask about next.
+    found: Option<ReadFiles>,
+    /// A bank statement waiting for its company to be made.
+    statement: Option<FoundBank>,
+    sorting: Sorting,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -91,19 +105,23 @@ impl BooksPage {
         let tab = match view {
             BooksView::Accounts => Tab::Accounts,
             BooksView::Reports => Tab::Reports,
+            BooksView::Bank => Tab::Bank,
             _ => Tab::Entries,
         };
-        let wanted = matches!(view, BooksView::MoneyIn | BooksView::MoneyOut | BooksView::Journal).then_some(view);
-        BooksPage { tab, report: Report::Income, search, file: books::view().company.map(|c| c.path), menu_open: false, over: None, wanted, focus: cx.focus_handle(), _sub: sub }
+        let wanted = matches!(view, BooksView::MoneyIn | BooksView::MoneyOut | BooksView::Journal | BooksView::Import).then_some(view);
+        BooksPage { tab, report: Report::Income, search, file: books::view().company.map(|c| c.path), menu_open: false, over: None, wanted, found: None, statement: None, sorting: Sorting::default(), focus: cx.focus_handle(), _sub: sub }
     }
 
     /// Opens a form over the page, and closes it when it's done.
     fn open_form<F: Render + EventEmitter<FormEvent>>(&mut self, form: Entity<F>, cx: &mut Context<Self>) {
         let sub = cx.subscribe(&form, |p, _, e: &FormEvent, cx| {
+            p.over = None;
+            let statement = p.statement.take();
             if let FormEvent::Done(words) = e {
                 toast_success(words.clone(), cx);
+                // The company is made: now the statement can go in.
+                p.found = statement.map(ReadFiles::Bank);
             }
-            p.over = None;
             cx.notify();
         });
         self.over = Some(Over::Form(form.into(), sub));
@@ -125,6 +143,70 @@ impl BooksPage {
             }
             _ => {}
         }
+    }
+
+    /// Asks for files of any kind, reads them and says what they are.
+    fn choose_files(&mut self, cx: &mut Context<Self>) {
+        if cfg!(feature = "snapshots") {
+            // Drawing the screens: the stand-in add-on answers without files.
+            return self.read_files(vec![], None, cx);
+        }
+        let chosen = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let _ = this.update(cx, |p, cx| p.read_files(paths, None, cx));
+        })
+        .detach();
+    }
+
+    fn read_files(&mut self, paths: Vec<PathBuf>, order: Option<DateOrder>, cx: &mut Context<Self>) {
+        self.over = None;
+        cx.notify();
+        let this = cx.weak_entity();
+        let again = paths.clone();
+        books::read_files(paths, order, cx, move |answer, cx| {
+            let _ = this.update(cx, |p, cx| {
+                match answer {
+                    Ok(ReadAnswer::Found(ReadFiles::Company { path })) => books::open_company(path, cx),
+                    Ok(ReadAnswer::Found(found)) => p.found = Some(found),
+                    Ok(ReadAnswer::AskDates(words)) => p.over = Some(Over::Dates(again, words.into())),
+                    Err(e) => p.over = Some(Over::Unread(e.into())),
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// Opens the next question about files that were read.
+    fn open_found(&mut self, found: ReadFiles, window: &mut Window, cx: &mut Context<Self>) {
+        let form = match found {
+            ReadFiles::Company { path } => return books::open_company(path, cx),
+            ReadFiles::Books(b) => Found::Books(b),
+            ReadFiles::Sage(s) => Found::Sage(s),
+            ReadFiles::Bank(bank) => {
+                let v = books::view();
+                match v.ledger.clone().filter(|_| v.writable()) {
+                    Some(ledger) => {
+                        self.tab = Tab::Bank;
+                        let form = cx.new(|cx| StatementModal::new(ledger, bank, cx));
+                        self.open_form(form, cx);
+                    }
+                    None => {
+                        self.statement = Some(bank);
+                        self.new_company(window, cx);
+                    }
+                }
+                return;
+            }
+        };
+        let form = cx.new(|cx| ImportModal::new(form, window, cx));
+        self.open_form(form, cx);
+    }
+
+    fn new_company(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let for_statement = self.statement.is_some();
+        let form = cx.new(|cx| CompanyModal::new(for_statement, window, cx));
+        self.open_form(form, cx);
     }
 
     fn correct(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
@@ -228,7 +310,28 @@ impl BooksPage {
             items.push(None);
         }
         items.push(Some(MenuItem::new("Refresh", |_, cx| books::refresh(cx)).icon(Lucide::RefreshCw)));
-        items.push(Some(MenuItem::new("Open a company file…", |_, cx| choose_company_file(cx)).icon(Lucide::FolderKanban)));
+        if v.opens_files() {
+            let (f, n) = (cx.weak_entity(), cx.weak_entity());
+            items.push(Some(
+                MenuItem::new("Open or import…", move |_, cx| {
+                    let _ = f.update(cx, |p, cx| p.choose_files(cx));
+                })
+                .icon(Lucide::FolderKanban),
+            ));
+            items.push(None);
+            items.push(Some(MenuItem::new("Export everything (Excel)…", |_, cx| books::export(Export::Workbook, cx)).icon(Lucide::Download)));
+            items.push(Some(MenuItem::new("Export statements (PDF)…", |_, cx| books::export(Export::Statements, cx)).icon(Lucide::Download)));
+            items.push(Some(MenuItem::new("Export entries (CSV)…", |_, cx| books::export(Export::Journal, cx)).icon(Lucide::Download)));
+            items.push(None);
+            items.push(Some(
+                MenuItem::new("New company…", move |w, cx| {
+                    let _ = n.update(cx, |p, cx| p.new_company(w, cx));
+                })
+                .icon(Lucide::Plus),
+            ));
+        } else {
+            items.push(Some(MenuItem::new("Open a company file…", |_, cx| choose_company_file(cx)).icon(Lucide::FolderKanban)));
+        }
         if can_make_sample(v) {
             items.push(Some(MenuItem::new("New sample company", |_, cx| books::open_sample(true, cx)).icon(Lucide::Star)));
         }
@@ -255,12 +358,7 @@ fn choose_company_file(cx: &mut App) {
 const WORKS_FROM: &str = "0.2.0";
 
 fn can_make_sample(v: &View) -> bool {
-    v.installed.as_ref().is_some_and(|i| !needs_update(&i.version))
-}
-
-fn needs_update(installed: &str) -> bool {
-    let parts = |s: &str| s.split(['.', '-']).take(3).map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
-    parts(installed) < parts(WORKS_FROM)
+    v.installed.as_ref().is_some_and(|i| at_least(&i.version, WORKS_FROM))
 }
 
 impl Page for BooksPage {
@@ -279,7 +377,13 @@ impl Page for BooksPage {
         let mut actions = div().flex().items_center().gap(r(2.));
         match &v.company {
             None => {
-                actions = actions.child(Button::secondary("books-open", "Open company file…").disabled(busy).on_click(|_, _, cx| choose_company_file(cx)));
+                if v.opens_files() {
+                    actions = actions
+                        .child(Button::secondary("books-new", "New company").disabled(busy).on_click(cx.listener(|p, _, w, cx| p.new_company(w, cx))))
+                        .child(Button::primary("books-open", "Open or import…").disabled(busy).on_click(cx.listener(|p, _, _, cx| p.choose_files(cx))));
+                } else {
+                    actions = actions.child(Button::secondary("books-open", "Open company file…").disabled(busy).on_click(|_, _, cx| choose_company_file(cx)));
+                }
             }
             Some(c) => {
                 if c.test_file {
@@ -307,21 +411,29 @@ impl Render for BooksPage {
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
                 self.over = None;
             }
+            self.sorting = Sorting::default();
             self.file = file;
         }
-        if v.writable() {
+        if v.busy.is_none() && self.wanted == Some(BooksView::Import) && v.opens_files() {
+            self.wanted = None;
+            self.choose_files(cx);
+        }
+        if v.writable() && self.wanted != Some(BooksView::Import) {
             if let Some(which) = self.wanted.take() {
                 self.open_new(which, window, cx);
             }
         }
+        if let Some(found) = self.found.take() {
+            self.open_found(found, window, cx);
+        }
         let mut page = div().w_full().max_w(px(1160.)).mx_auto().px(r(7.)).pt(r(6.)).pb(r(14.)).flex().flex_col();
 
-        let Some(installed) = &v.installed else {
+        if v.installed.is_none() {
             return page.child(card(&t).child(
                 EmptyState::new("books-not-installed", "Books isn't installed", "Install the Books add-on in Settings → Add-ons to keep the company's books here.")
                     .action("Open Settings", |_, w, cx| navigate(Route::Settings, w, cx)),
             ));
-        };
+        }
 
         if let Some(busy) = v.busy {
             page = page.child(text(busy, 13.0, 600, t.fg2).mb(r(4.)).line_height(px(19.5)));
@@ -329,16 +441,21 @@ impl Render for BooksPage {
         if let Some(e) = &v.error {
             page = page.child(notice(&t, "Books couldn\u{2019}t do that", e.clone(), t.red, None));
         }
-        if needs_update(&installed.version) {
+        if !v.opens_files() {
+            let (title, words) = if can_make_sample(&v) {
+                ("Update Books to open more files", "The new version opens QuickBooks, Xero, Sage, Excel and bank files. It\u{2019}s in Settings → Add-ons.")
+            } else {
+                ("Update Books to work in it", "This version can only show a company file. The new one is in Settings → Add-ons.")
+            };
             let update = Button::primary("books-update", "Open Settings").small().on_click(|_, w, cx| navigate(Route::Settings, w, cx));
-            page = page.child(notice(&t, "Update Books to work in it", "This version can only show a company file. The new one is in Settings → Add-ons.".into(), t.fg, Some(update.into_any_element())));
+            page = page.child(notice(&t, title, words.into(), t.fg, Some(update.into_any_element())));
         }
 
         let Some(company) = &v.company else {
             if v.busy.is_none() {
-                page = page.child(card(&t).child(no_company(&v)));
+                page = page.child(card(&t).child(self.no_company(&v, cx)));
             }
-            return page;
+            return page.children(self.over(&t, false, window, cx));
         };
         if v.ledger.is_some() && !v.writable() {
             page = page.child(notice(
@@ -374,19 +491,6 @@ fn notice(t: &Theme, title: &'static str, words: String, color: gpui::Hsla, acti
     .children(action)
 }
 
-fn no_company(v: &View) -> EmptyState {
-    if can_make_sample(v) {
-        EmptyState::new(
-            "books-empty",
-            "Try Books with a sample company",
-            "It comes with six months of made-up entries. Record money in and out, fix mistakes and read the reports. Nothing in it counts.",
-        )
-        .action("Open a sample company", |_, _, cx| books::open_sample(false, cx))
-    } else {
-        EmptyState::new("books-empty", "No company file open", "The company's books live in a company file of their own, apart from your profiles.").action("Open company file…", |_, _, cx| choose_company_file(cx))
-    }
-}
-
 /// Where the open file is, and its dates.
 fn file_line(t: &Theme, c: &CompanySummary) -> impl IntoElement {
     let file = PathBuf::from(&c.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| c.path.clone());
@@ -402,6 +506,32 @@ fn file_line(t: &Theme, c: &CompanySummary) -> impl IntoElement {
 }
 
 impl BooksPage {
+    fn no_company(&self, v: &View, cx: &mut Context<Self>) -> gpui::Div {
+        let sample = || Button::ghost("books-sample", "Or try it with a sample company").small().on_click(|_, _, cx| books::open_sample(false, cx));
+        if v.opens_files() {
+            let this = cx.weak_entity();
+            let empty = EmptyState::new(
+                "books-empty",
+                "Open the company\u{2019}s books",
+                "Choose files from QuickBooks, Xero, Sage 50 or Excel, or a bank statement. Books works out what they are.",
+            )
+            .action("Open or import…", move |_, _, cx| {
+                let _ = this.update(cx, |p, cx| p.choose_files(cx));
+            });
+            return div().child(empty).child(div().flex().justify_center().pb(r(8.)).child(sample()));
+        }
+        div().child(if can_make_sample(v) {
+            EmptyState::new(
+                "books-empty",
+                "Try Books with a sample company",
+                "It comes with six months of made-up entries. Record money in and out, fix mistakes and read the reports. Nothing in it counts.",
+            )
+            .action("Open a sample company", |_, _, cx| books::open_sample(false, cx))
+        } else {
+            EmptyState::new("books-empty", "No company file open", "The company's books live in a company file of their own, apart from your profiles.").action("Open company file…", |_, _, cx| choose_company_file(cx))
+        })
+    }
+
     fn ledger(&self, t: &Theme, v: &View, company: &CompanySummary, ledger: &Arc<Ledger>, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let number = |cents: i64| figures(cents_text(cents), 22.0, t.fg);
         let since = format!("Since {}", day(company.fiscal_year.start));
@@ -413,11 +543,17 @@ impl BooksPage {
         ])
         .mb(r(6.));
 
+        let mut tabs = vec![Segment::new(Tab::Entries, "Entries"), Segment::new(Tab::Accounts, "Accounts")];
+        if let Some(bank) = &ledger.bank {
+            let tab = Segment::new(Tab::Bank, "Bank");
+            tabs.push(if bank.left() > 0 { tab.count(bank.left()) } else { tab });
+        }
+        tabs.push(Segment::new(Tab::Reports, "Reports"));
         let this = cx.weak_entity();
         let tabs = segmented(
             "books-tabs",
             &self.tab,
-            vec![Segment::new(Tab::Entries, "Entries"), Segment::new(Tab::Accounts, "Accounts"), Segment::new(Tab::Reports, "Reports")],
+            tabs,
             move |tab, _, cx| {
                 let _ = this.update(cx, |p, cx| {
                     p.tab = tab;
@@ -454,6 +590,13 @@ impl BooksPage {
             Tab::Accounts => tables::accounts(t, window, &ledger.accounts, move |n, _, cx| {
                 let _ = this.update(cx, |p, cx| p.open_account(n, cx));
             }),
+            Tab::Bank => match &ledger.bank {
+                Some(bank) => {
+                    bar = bar.child(self.bank_bar(bank, v.writable(), cx));
+                    self.bank(t, ledger, bank, v.writable(), cx)
+                }
+                None => div(),
+            },
             Tab::Reports => {
                 let reports = segmented(
                     "books-reports",
@@ -499,6 +642,31 @@ impl BooksPage {
         };
         match self.over.as_ref()? {
             Over::Form(form, _) => Some(form.clone().into_any_element()),
+            Over::Dates(paths, words) => {
+                let pick = |id: &'static str, label: &'static str, order: DateOrder| {
+                    let paths = paths.clone();
+                    Button::secondary(id, label).on_click(cx.listener(move |p, _, _, cx| p.read_files(paths.clone(), Some(order), cx)))
+                };
+                Some(
+                    Modal::new("books-dates", "Which comes first in the dates?", close)
+                        .size(ModalSize::Sm)
+                        .focus(&self.focus)
+                        .child(text(words.clone(), 13.0, 500, t.fg2).line_height(px(19.5)).whitespace_normal())
+                        .footer(pick("books-dates-month", "The month", DateOrder::MonthFirst))
+                        .footer(pick("books-dates-day", "The day", DateOrder::DayFirst))
+                        .into_any_element(),
+                )
+            }
+            Over::Unread(words) => Some(
+                Modal::new("books-unread", "Books can\u{2019}t use this", close)
+                    .focus(&self.focus)
+                    .child(text(words.clone(), 13.0, 500, t.fg2).line_height(px(19.5)).whitespace_normal())
+                    .footer(Button::primary("books-unread-again", "Choose other files…").on_click(cx.listener(|p, _, _, cx| {
+                        p.over = None;
+                        p.choose_files(cx);
+                    })))
+                    .into_any_element(),
+            ),
             Over::Account(name, _, activity) => {
                 let body = match activity {
                     None => reading(),
@@ -552,16 +720,4 @@ fn entry_story(t: &Theme, e: &Entry, open: impl Fn(i64, &mut Window, &mut App) +
         links = links.child(Button::secondary(SharedString::from(format!("books-tie-{id}")), format!("{how} entry {id}")).small().on_click(move |_, w, cx| open(id, w, cx)));
     }
     story.child(links)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::needs_update;
-
-    #[test]
-    fn older_books_only_shows_files() {
-        for (version, old) in [("0.1.1", true), ("0.1.10", true), ("0.2.0", false), ("0.10.0", false), ("1.0.0", false), ("0.0.0-stand-in", true)] {
-            assert_eq!(needs_update(version), old, "{version}");
-        }
-    }
 }

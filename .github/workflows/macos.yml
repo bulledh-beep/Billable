@@ -219,10 +219,10 @@ jobs:
           export BILLABLE_SNAPSHOTS="$RUNNER_TEMP/snapshots"
           # A stand-in Books add-on with a made-up test company, so Books draws too
           scripts/books-stand-in.sh "$BILLABLE_USER_DATA"
-          export BILLABLE_SNAPSHOT_ROUTES="/,/clients,/projects,/time,/billing,/reports,/tax-overview,/books,/books/accounts,/books/reports,/books/money-out,/books/journal,/settings"
+          export BILLABLE_SNAPSHOT_ROUTES="/,/clients,/projects,/time,/billing,/reports,/tax-overview,/books,/books/accounts,/books/bank,/books/reports,/books/import,/books/money-out,/books/journal,/settings"
           perl -e 'alarm 600; exec @ARGV' target/ci/billable
           ls -la "$BILLABLE_SNAPSHOTS"
-          test "$(ls "$BILLABLE_SNAPSHOTS"/*.png | wc -l)" -eq 13
+          test "$(ls "$BILLABLE_SNAPSHOTS"/*.png | wc -l)" -eq 15
 
       - uses: actions/upload-artifact@v7
         if: always()

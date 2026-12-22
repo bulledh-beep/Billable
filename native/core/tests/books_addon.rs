@@ -140,3 +140,60 @@ fn works_in_the_sample_company() {
     engine.shut_down();
     fs::remove_dir_all(&data).unwrap();
 }
+
+/// Another program's journal becomes a company, a bank statement is sorted
+/// into it, and the accountant's files come out. Needs only
+/// `BILLABLE_BOOKS_ADDON`.
+#[test]
+fn opens_other_programs_files() {
+    use billable_core::books::files::{DateOrder, Export, ImportChoices, ReadFiles, SortAs, ASK_DATES};
+    use billable_core::books::ledger::Group;
+
+    let Some(program) = std::env::var_os("BILLABLE_BOOKS_ADDON") else {
+        eprintln!("skipped: set BILLABLE_BOOKS_ADDON to run it");
+        return;
+    };
+    let data = std::env::temp_dir().join(new_form_id());
+    fs::create_dir_all(&data).unwrap();
+    let addon = BooksAddon::in_user_data(&data);
+    addon.install(&PathBuf::from(program), chrono::Utc::now()).unwrap();
+    let mut engine = addon.start().unwrap();
+    engine.set_today(chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap());
+
+    let journal = data.join("Journal.csv");
+    fs::write(&journal, "Example Co,,,,\nJournal,,,,\nDate,Memo,Account,Debit,Credit\n03/04/2026,Tripod,Mystery,40.00,\n,,Chequing,,40.00\n").unwrap();
+    let asked = engine.read_files(&[journal.clone()], None).unwrap_err();
+    assert_eq!(asked.code(), Some(ASK_DATES), "{asked}");
+    let ReadFiles::Books(found) = engine.read_files(&[journal], Some(DateOrder::DayFirst)).unwrap() else { panic!("not books") };
+    assert_eq!(found.company.as_deref(), Some("Example Co"));
+    assert_eq!(found.entries, 1);
+    let mystery = found.accounts.iter().find(|a| a.name == "Mystery").unwrap();
+    assert!(mystery.guessed);
+    let choices = ImportChoices { name: "Example Co".into(), fiscal_month: 1, opening_date: None, groups: [(mystery.index, Group::Asset)].into() };
+    let company = engine.import_files(&data.join("a.tally"), "sam", &choices).unwrap();
+    assert!(company.test_file);
+    assert_eq!(engine.accounts().unwrap().iter().find(|a| a.name == "Mystery").unwrap().group, Group::Asset);
+
+    let company = engine.create_company(&data.join("b.tally"), "sam", "New Co", 4).unwrap();
+    assert_eq!(company.fiscal_year.start.to_string(), "2026-04-01");
+    assert_eq!(engine.bank_lines(None).unwrap().accounts, []);
+    let statement = data.join("bank.csv");
+    fs::write(&statement, "Date,Description,Amount\n2026-12-15,COFFEE BAR,-5.25\n2026-12-16,OLD,1.00\n").unwrap();
+    let ReadFiles::Bank(bank) = engine.read_files(&[statement], None).unwrap() else { panic!("not a statement") };
+    assert_eq!((bank.lines, bank.in_cents, bank.out_cents), (2, 100, 525));
+    assert_eq!(engine.import_bank(1060, false).unwrap().added, 2);
+    let left = engine.bank_lines(None).unwrap();
+    assert_eq!((left.account, left.left()), (Some(1060), 2));
+    let sorted = engine
+        .sort_bank_lines(&[(left.lines[0].id, SortAs::Category { account: 5510, tax_code: Some("G".into()) }), (left.lines[1].id, SortAs::Ignore), (999, SortAs::Ignore)])
+        .unwrap();
+    assert_eq!((sorted.sorted, sorted.failed.len()), (2, 1));
+    assert_eq!(engine.bank_lines(None).unwrap().left(), 0);
+    for what in [Export::Workbook, Export::Statements, Export::Journal] {
+        let to = data.join(what.file_name("New Co", company.session_date));
+        engine.export(what, &to).unwrap();
+        assert!(fs::metadata(to).unwrap().len() > 200);
+    }
+    engine.shut_down();
+    fs::remove_dir_all(&data).unwrap();
+}
