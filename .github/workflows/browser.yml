@@ -1,0 +1,57 @@
+name: Browser check
+
+# Tries FeedHQ's own Chrome profile, and pictures with password boxes painted
+# over, in real Chrome on a Mac. Only when the code behind them changes.
+on:
+  pull_request:
+    paths:
+      - native/agents/src/own_chrome.rs
+      - native/agents/src/picture.rs
+      - native/agents/src/computer.rs
+      - native/agents/src/shot.rs
+      - native/agents/examples/browser_check.rs
+      - native/scripts/browser-check.sh
+      - .github/workflows/browser.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chrome:
+    name: Pictures and profile in Chrome
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: native
+          key: browser
+
+      # The image's Chrome is quarantined, so macOS waits for somebody to say
+      # it may open. Nobody is here; this throwaway Mac's copy is let through.
+      - name: Let this Mac's Chrome open
+        run: sudo xattr -dr com.apple.quarantine "/Applications/Google Chrome.app"
+
+      - name: Try it in Chrome
+        timeout-minutes: 12
+        run: scripts/browser-check.sh "$RUNNER_TEMP/browser"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: Browser-pictures
+          path: ${{ runner.temp }}/browser
+          if-no-files-found: ignore
+          retention-days: 7

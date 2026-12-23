@@ -257,7 +257,7 @@ pub fn perform(tool: &str, args: &Value) -> Result<Vec<Value>, String> {
 pub use mac::{access, front_app, key as press_key, request_control, request_screen, type_text};
 /// For taking over the browser (`takeover.rs`): Chrome's window, a picture
 /// of part of the screen, and input at display points.
-pub use mac::{backing_scale, bring_chrome, capture_region, chrome_url, show_chrome_tab, chrome_window, drag_to, hold_display_awake, main_display, narrow_chrome, press_at, release_at, restore_chrome, scroll_at, tap_at};
+pub use mac::{backing_scale, bring_chrome, capture_region, chrome_pid, chrome_url, show_chrome_tab, chrome_window, drag_to, hold_display_awake, main_display, narrow_chrome, press_at, release_at, restore_chrome, scroll_at, tap_at};
 
 /// A part of the main display, in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -464,6 +464,9 @@ mod mac {
         if !unsafe { CGPreflightScreenCaptureAccess() } {
             return Err("Billable needs Screen Recording to see the screen. Turn it on in Agents → Tools.".into());
         }
+        // Chrome in front: its password boxes are painted over, as far as
+        // they can be found quickly (a password shows only as dots anyway).
+        let boxes = if front_app().is_some_and(|a| a.starts_with("Google Chrome")) { crate::picture::password_boxes(Duration::from_secs(3)).unwrap_or_default() } else { Vec::new() };
         let path: PathBuf = std::env::temp_dir().join(format!("billable-shot-{}.jpg", crate::util::new_id("s")));
         let p = path.to_string_lossy().to_string();
         let shot = run_with_timeout(Command::new("/usr/sbin/screencapture").args(["-x", "-C", "-m", "-t", "jpg", &p]), Duration::from_secs(10));
@@ -476,7 +479,8 @@ mod mac {
         let _ = run_with_timeout(Command::new("/usr/bin/sips").args(["-z", &h.to_string(), &w.to_string(), &p]), Duration::from_secs(10));
         let bytes = std::fs::read(&path).map_err(|e| e.to_string());
         let _ = std::fs::remove_file(&path);
-        let data = base64::engine::general_purpose::STANDARD.encode(bytes?);
+        let bytes = crate::picture::paint(&bytes?, super::Region { x: 0.0, y: 0.0, w: d.0, h: d.1 }, &boxes, 80)?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         let app = front_app().map(|a| format!(" {a} is in front.")).unwrap_or_default();
         Ok(vec![json!({"type": "image", "data": data, "mimeType": "image/jpeg"}), json!({"type": "text", "text": format!("Screen {w}×{h}.{app}")})])
     }
@@ -641,6 +645,11 @@ mod mac {
     /// The front Chrome window on screen, in display points.
     pub fn chrome_window() -> Option<super::Region> {
         front_chrome().map(|(r, _)| r)
+    }
+
+    /// The process the front Chrome window belongs to.
+    pub fn chrome_pid() -> Option<i32> {
+        front_chrome().map(|(_, pid)| pid).filter(|pid| *pid > 0)
     }
 
     fn front_chrome() -> Option<(super::Region, i32)> {
@@ -922,6 +931,9 @@ mod mac {
     }
     pub fn request_screen() {}
     pub fn request_control() {}
+    pub fn chrome_pid() -> Option<i32> {
+        None
+    }
     pub fn front_app() -> Option<String> {
         None
     }

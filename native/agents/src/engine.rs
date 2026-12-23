@@ -997,6 +997,7 @@ impl State {
                 let method = req.method.clone();
                 return self.repo_request(&method, p, to);
             }
+            "browser.setUp" => crate::own_chrome::set_up().map(|s| json!({ "chrome": s.word() })).map_err(ProtoError::bad_request),
             "computer.allow" => {
                 match p.get("which").and_then(Value::as_str) {
                     Some("screen") => computer::request_screen(),
@@ -2574,6 +2575,8 @@ impl State {
                     if self.browser_on(&t.id) {
                         list.extend(vault::tools());
                         list.push(crate::takeover::tool());
+                        list.push(crate::picture::tool());
+                        list.push(crate::site_notes::tool());
                     }
                 }
                 let _ = reply.send(Ok(tools));
@@ -2589,6 +2592,14 @@ impl State {
         }
         if name == crate::takeover::TOOL {
             return self.takeover_call(&t, args, reply);
+        }
+        if name == crate::picture::TOOL {
+            return self.picture_call(&t, args, reply);
+        }
+        if name == crate::site_notes::TOOL {
+            let result = if self.browser_on(&t.id) { crate::site_notes::run(&crate::site_notes::path_beside(&self.cfg.db_path), &args) } else { Err("Site notes are only for chats with Chrome on.".into()) };
+            let _ = reply.send(result.map(|text| json!({ orchestrator::CONTENT: [{"type": "text", "text": text}] })));
+            return;
         }
         let coordinator = |r: Result<Value, String>| {
             if seat == Seat::Coordinator {
@@ -2948,6 +2959,28 @@ impl State {
         });
     }
 
+    /// `send_browser_picture` (picture.rs): the chat's page, with password
+    /// boxes painted over, to the errand's picture address.
+    fn picture_call(&mut self, t: &Thread, args: Value, reply: Sender<Result<Value, String>>) {
+        let refuse = |m: &str| {
+            let _ = reply.send(Err(m.to_string()));
+        };
+        if !self.turns.contains_key(&t.id) {
+            return refuse("Send pictures while you're answering the person's message.");
+        }
+        if !self.browser_on(&t.id) {
+            return refuse("This chat doesn't have Chrome.");
+        }
+        if self.screen_holder.as_deref().is_some_and(|h| h != t.id && self.turns.contains_key(h)) {
+            return refuse("Another chat is using the screen right now. Try again when it's finished.");
+        }
+        self.screen_holder = Some(t.id.clone());
+        std::thread::spawn(move || {
+            let result = crate::picture::send(&args).map(|line| json!({ orchestrator::CONTENT: [{"type": "text", "text": line}] }));
+            let _ = reply.send(result);
+        });
+    }
+
     /// Hand Chrome to the person (takeover.rs): the call waits, so the chat
     /// is paused, until they hand it back, the link runs out or the turn ends.
     fn takeover_call(&mut self, t: &Thread, args: Value, reply: Sender<Result<Value, String>>) {
@@ -3102,6 +3135,7 @@ impl State {
         json!({
             "servers": servers::list(&self.places(), cwd, &self.mcp_status),
             "computer": computer::access().to_json(),
+            "chrome": crate::own_chrome::state().word(),
         })
     }
 

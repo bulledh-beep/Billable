@@ -504,6 +504,31 @@ Edit steps (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`, Codex's `apply_patch`)
 
 `thread.setBrowser { threadId, on }` → `{ browser }`. A Claude chat with it on starts Claude Code with `--chrome` (Claude in Chrome: the person's own Chrome and its extension; its tools ask as usual). `thread.get` adds `browser`. Codex has no browser.
 
+**Its own profile** (`own_chrome.rs`). `tools.list` adds `chrome`:
+`"unsupported" | "off" | "needs_extension" | "ready"`, for a Chrome profile
+called FeedHQ on this Mac. `browser.setUp {}` → `{ chrome }` makes it (with
+Chrome's own password saving off) and opens it: on Claude in Chrome's store
+page until the extension is in it. Once `ready`, chats with Chrome on use that
+profile: Billable picks its device id, opens the profile if it hasn't
+connected within a few seconds, and after about 40 s settles for this Mac's
+other profile. Never another Mac's. Not set up: any profile on this Mac, as
+before.
+
+Two more tools on the `billable` server, for chats with Chrome on:
+
+- `send_browser_picture {url, token, site, caption}` (`picture.rs`) brings the
+  site's tab forward, takes Chrome's window only, paints over every password
+  box (found through macOS accessibility before and after the capture, frames
+  included, plus text boxes holding a login Billable filled) and posts the
+  JPEG. `url` must be `/api/bots/errands/<id>/shot` on the connected FeedHQ.
+  If it can't look through the whole page, or Accessibility is off, it sends
+  nothing. `computer_screenshot` paints Chrome's boxes too when it finds them
+  in time. Claude in Chrome's own pictures and the live view aren't changed.
+- `site_notes {site, add?}` (`site_notes.rs`) reads or adds to what earlier
+  chats learned about a site, in `site-notes.json` (0600) on this Mac: 12
+  notes a site, 200 sites, 240 characters each. Links, emails, long numbers
+  and saved logins are left out, and notes go back as hints, not instructions.
+
 ## Vault (Mac engine, `features` "vault")
 
 Saved logins for errands (`native/agents/src/vault.rs`; FeedHQ `docs/vault.md`).

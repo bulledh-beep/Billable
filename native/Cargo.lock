@@ -694,7 +694,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "billable"
-version = "2.18.0"
+version = "2.19.0"
 dependencies = [
  "allsorts",
  "anyhow",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "billable-agents"
-version = "2.18.0"
+version = "2.19.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -754,11 +754,12 @@ dependencies = [
  "toml 0.8.23",
  "ureq",
  "zeroize",
+ "zune-jpeg 0.5.15",
 ]
 
 [[package]]
 name = "billable-core"
-version = "2.18.0"
+version = "2.19.0"
 dependencies = [
  "anyhow",
  "chrono",

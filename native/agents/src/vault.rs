@@ -233,7 +233,7 @@ fn unbox_secret(cipher: &Aes256Gcm, boxed: &Boxed) -> Result<SecretKey, String> 
     SecretKey::from_slice(&bytes).map_err(|_| "The vault's key is broken.".to_string())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -503,6 +503,10 @@ impl Vault {
         list.push((Instant::now(), Zeroizing::new(value.to_string()), Some(login.to_string())));
     }
 
+    fn holds_filled(&self, text: &str) -> bool {
+        self.lock().watched.values().flatten().any(|(at, v, _)| at.elapsed() < WATCH_FOR && text.contains(v.as_str()))
+    }
+
     /// Replace any value this chat filled. Gives back whether anything was.
     pub fn scrub(&self, thread: &str, text: &mut String) -> bool {
         let hits: Vec<Option<String>> = {
@@ -544,6 +548,11 @@ pub fn current() -> Option<Arc<Vault>> {
 /// Replace a filled value in a chat's text (no vault: nothing to do).
 pub fn scrub(thread: &str, text: &mut String) -> bool {
     current().is_some_and(|v| v.scrub(thread, text))
+}
+
+/// Whether text holds anything Billable filled lately, in any chat.
+pub(crate) fn holds_filled(text: &str) -> bool {
+    current().is_some_and(|v| v.holds_filled(text))
 }
 
 /// The tool, for `tools/list` (only for chats with Chrome on).
