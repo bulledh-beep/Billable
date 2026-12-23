@@ -38,8 +38,11 @@ inherits = "release"
 lto = false
 codegen-units = 16
 
-# Layout snapping that matches Chromium (see vendor/gpui-pre/BILLABLE_PATCH.md),
-# and Windows drawing under native child views (vendor/gpui-pre-windows/BILLABLE_PATCH.md)
+# Our patched copies of two GPUI crates: layout snapping that matches Chromium
+# (vendor/gpui-pre/BILLABLE_PATCH.md) and Windows drawing under native child
+# views (vendor/gpui-pre-windows/BILLABLE_PATCH.md). They're taken from this
+# repository at a fixed commit, not by path: CI never keeps path crates, so by
+# path every job rebuilt all of GPUI. To change one, see vendor/README.md.
 [patch.crates-io]
-gpui-pre = { path = "vendor/gpui-pre" }
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+gpui-pre = { git = "https://github.com/bulledh-beep/Billable", rev = "62aa1a4878ebed45f1fe48125827dd0363ab89b2" }
+gpui-pre-windows = { git = "https://github.com/bulledh-beep/Billable", rev = "62aa1a4878ebed45f1fe48125827dd0363ab89b2" }
