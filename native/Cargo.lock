@@ -3206,6 +3206,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.11"
+source = "git+https://github.com/bulledh-beep/Billable?rev=62aa1a4878ebed45f1fe48125827dd0363ab89b2#62aa1a4878ebed45f1fe48125827dd0363ab89b2"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3654,6 +3655,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-windows"
 version = "0.3.11"
+source = "git+https://github.com/bulledh-beep/Billable?rev=62aa1a4878ebed45f1fe48125827dd0363ab89b2#62aa1a4878ebed45f1fe48125827dd0363ab89b2"
 dependencies = [
  "accesskit",
  "accesskit_windows",

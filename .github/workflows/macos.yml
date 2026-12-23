@@ -5,11 +5,16 @@ name: macOS and Windows build
 # for Windows (x64), packs its installer, installs it on a Windows runner and
 # launches it. A release carries both: the DMG and the Windows installer.
 #
-# Everything that can run at once does: the two slices build on separate Macs
-# while the unit tests and the Intel screen check run alongside, then one job
-# joins the slices into the app. Rust's compiled libraries are cached, so only
-# Billable's own crates rebuild. Pull requests and pushes use the "ci" profile
-# (no fat LTO); tags and Run workflow build exactly what ships ("release").
+# GitHub runs only a few Macs at once for the whole account, so pull requests
+# and pushes use few Mac jobs: one builds both slices and joins them into the
+# app, beside the unit tests and the Intel Mac's checks. A release's slices are
+# slow (fat LTO), so there each builds on its own Mac first. On Windows the
+# tests, the app and the screens each get their own machine.
+#
+# Rust's compiled libraries are cached, so only Billable's own crates rebuild;
+# only main saves them, as GitHub keeps 10 GB and copies from every pull request
+# pushed the useful ones out. Pull requests and pushes use the "ci" profile (no
+# fat LTO); tags and Run workflow build exactly what ships ("release").
 on:
   push:
     branches: [main]
@@ -20,18 +25,24 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces an older check of the same branch, but a push to main
+# never cancels a release that's running (Run workflow has a group of its own).
 concurrency:
-  group: macos-${{ github.ref }}
+  group: macos-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-release' || '' }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  # Enough for a readable backtrace, and much less to compile, link and cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   # What ships is built with the release profile; checks use the quicker ci one.
   PROFILE: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && 'release' || 'ci' }}
 
 jobs:
   slice:
     name: Build ${{ matrix.arch }} slice
+    # Releases only: otherwise the universal job builds both itself.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 60
     strategy:
@@ -54,6 +65,7 @@ jobs:
         with:
           workspaces: native
           key: ${{ matrix.target }}-${{ env.PROFILE }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the ${{ matrix.arch }} binary (${{ env.PROFILE }} profile)
         run: |
@@ -86,6 +98,7 @@ jobs:
         with:
           workspaces: native
           key: tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Unit tests (Apple Silicon)
         run: cargo test --workspace
@@ -93,15 +106,38 @@ jobs:
   universal:
     name: Universal app (Apple Silicon)
     needs: slice
+    # The slices are skipped unless this is a release.
+    if: ${{ !cancelled() && (needs.slice.result == 'success' || needs.slice.result == 'skipped') }}
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: native
     steps:
       - uses: actions/checkout@v7
 
+      - name: Rust toolchain
+        if: needs.slice.result == 'skipped'
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        if: needs.slice.result == 'skipped'
+        with:
+          workspaces: native
+          key: universal-${{ env.PROFILE }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build both slices (${{ env.PROFILE }} profile)
+        if: needs.slice.result == 'skipped'
+        run: |
+          for T in aarch64-apple-darwin x86_64-apple-darwin; do
+            BIN="$(scripts/build-slice.sh "$T" "$PROFILE")"
+            mkdir -p "$RUNNER_TEMP/slices/$T"
+            cp "$BIN" "$RUNNER_TEMP/slices/$T/billable"
+          done
+
       - uses: actions/download-artifact@v8
+        if: needs.slice.result == 'success'
         with:
           pattern: slice-*
           merge-multiple: true
@@ -205,7 +241,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: native
-          key: intel
+          key: intel-mac
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Unit tests (Intel)
         run: cargo test --workspace
@@ -234,6 +271,7 @@ jobs:
   intel-install:
     name: Intel Mac (install the DMG)
     needs: universal
+    if: ${{ !cancelled() && needs.universal.result == 'success' }}
     runs-on: macos-15-intel
     timeout-minutes: 20
     defaults:
@@ -270,8 +308,8 @@ jobs:
       - name: Launch the installed app on Intel
         run: scripts/smoke-test.sh "$RUNNER_TEMP/Applications/Billable.app"
 
-  windows:
-    name: Windows (build, test, installer)
+  windows-tests:
+    name: Windows (unit tests)
     runs-on: windows-2025
     timeout-minutes: 90
     defaults:
@@ -289,7 +327,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: native
-          key: windows-${{ env.PROFILE }}
+          key: windows-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The date tests were checked against Node in America/Edmonton and set
       # TZ for it, which only Unix honours; Windows takes the zone from the
@@ -301,10 +340,29 @@ jobs:
           Get-TimeZone
 
       - name: Unit tests (Windows)
-        run: cargo test -p billable-core -p billable
+        run: cargo test --workspace
 
-      - name: Agents engine tests (Windows)
-        run: cargo test -p billable-agents
+  windows:
+    name: Windows (build, installer)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: native
+          key: windows-app-${{ env.PROFILE }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build billable.exe (${{ env.PROFILE }} profile)
         run: |
@@ -499,6 +557,28 @@ jobs:
           path: native/release/*-setup.exe
           if-no-files-found: error
 
+  windows-screens:
+    name: Windows (screens)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: native
+          key: windows-screens
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       # Drawing the screens doesn't need the shipping build, so this uses
       # the ci profile. A look at how Windows draws Billable (fonts, sizes).
       - name: Draw every main screen on Windows
@@ -527,7 +607,7 @@ jobs:
     # The Intel jobs still run and report, but a release doesn't wait for
     # the slower Intel runners. It does wait for Windows, whose installer
     # goes in the same release.
-    needs: [tests, universal, windows]
+    needs: [tests, universal, windows, windows-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
